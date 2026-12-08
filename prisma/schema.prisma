@@ -77,3 +77,16 @@ model ErrorNotification {
   message   String
   createdAt DateTime @default(now())
 }
+
+// Saldo consolidado por ativo (ex: USDT, SOL) separando carteira Spot e Fundos.
+// Atualizado automaticamente em toda consulta, sincronização, resgate, compra ou venda.
+model AssetBalance {
+  id          String   @id @default(cuid())
+  asset       String   @unique
+  spotFree    Float    @default(0)
+  spotLocked  Float    @default(0)
+  fundingFree Float    @default(0)
+  totalFree   Float    @default(0)
+  updatedAt   DateTime @updatedAt
+  createdAt   DateTime @default(now())
+}

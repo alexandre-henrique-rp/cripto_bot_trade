@@ -29,11 +29,12 @@ describe("Sincronização de posição existente na Binance (Opção A)", () => 
   });
 
   it("deve assumir a posição apenas quando o saldo de SOL atingir o mínimo em USD (>= $5)", () => {
-    // 0.567 SOL a $180 = 0.56 * 180 = $100.80 -> deve assumir
-    const valida = avaliarPosicaoCarteira(0.567, "SOLUSDT", 180);
+    // 0.56789012 SOL a $180 -> quantidadePrecisao7 = 0.5678901, quantidadeAjustada = 0.567 (LOT_SIZE 3 casas)
+    const valida = avaliarPosicaoCarteira(0.56789012, "SOLUSDT", 180);
     assert.equal(valida.assumir, true);
-    assert.equal(valida.quantidadeAjustada, 0.56);
-    assert.equal(valida.valorEstimadoUsd, 100.8);
+    assert.equal(valida.quantidadePrecisao7, 0.5678901);
+    assert.equal(valida.quantidadeAjustada, 0.567);
+    assert.equal(valida.valorEstimadoUsd, 102.22);
 
     // 0.01 SOL a $180 = $1.80 (poeira abaixo de $5) -> não deve assumir
     const poeira = avaliarPosicaoCarteira(0.01, "SOLUSDT", 180);

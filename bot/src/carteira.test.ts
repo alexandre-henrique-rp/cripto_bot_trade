@@ -37,7 +37,7 @@ describe("Comando /carteira (carteira Spot na Binance)", () => {
     assert.equal(totalUsd, 630.5);
   });
 
-  it("deve formatar a mensagem exibindo saldos disponíveis, em ordem e total estimado", () => {
+  it("deve formatar a mensagem exibindo saldos disponíveis em Spot e Fundos com 7 casas", () => {
     const { itens, totalUsd } = calcularItensCarteira(
       [
         { asset: "SOL", free: "1.5", locked: "0.5" },
@@ -45,12 +45,26 @@ describe("Comando /carteira (carteira Spot na Binance)", () => {
       ],
       { SOLUSDT: 150 }
     );
+    const { itens: itensFundos, totalUsd: totalFundosUsd } =
+      calcularItensCarteira([{ asset: "SOL", free: "0.25", locked: "0" }], {
+        SOLUSDT: 150,
+      });
 
-    const texto = formatarMensagemCarteira(itens, totalUsd);
+    const texto = formatarMensagemCarteira(
+      itens,
+      totalUsd,
+      itensFundos,
+      totalFundosUsd
+    );
     assert.ok(texto.includes("💼 Carteira Binance Spot"));
-    assert.ok(texto.includes("• SOL: 2 (disp: 1.5 | ordem: 0.5)"));
-    assert.ok(texto.includes("• USDT: 50"));
-    assert.ok(texto.includes("💵 Total estimado:"));
+    assert.ok(
+      texto.includes("• SOL: 2.0000000 (disp: 1.5000000 | ordem: 0.5000000)")
+    );
+    assert.ok(texto.includes("• USDT: 50.0000000"));
+    assert.ok(texto.includes("💵 Total Spot estimado:"));
+    assert.ok(texto.includes("🏦 Carteira de Fundos (Funding)"));
+    assert.ok(texto.includes("• SOL: 0.2500000 ≈ $37.50"));
+    assert.ok(texto.includes("💰 Total geral (Spot + Fundos):"));
   });
 
   it("deve exibir mensagem amigável quando a carteira estiver vazia", () => {

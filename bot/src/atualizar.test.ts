@@ -3,12 +3,16 @@ import assert from "node:assert/strict";
 import { formatarMensagemAtualizar, type DadosAtualizacao } from "./atualizar.ts";
 
 describe("Comando /atualizar (Sincronização e Recálculo)", () => {
-  it("deve formatar aviso de venda manual quando posicaoLiberada for true", () => {
+  it("deve formatar aviso de venda manual quando posicaoLiberada for true e exibir 7 casas", () => {
     const dados: DadosAtualizacao = {
       symbol: "SOLUSDT",
       moeda: "SOL",
-      usdtLivre: 25.5,
-      saldoMoeda: 0,
+      usdtSpot: 25.5,
+      usdtFundos: 0,
+      usdtTotal: 25.5,
+      criptoSpot: 0,
+      criptoFundos: 0,
+      criptoTotal: 0,
       valorMoedaUsd: 0,
       precoAtual: 82.5,
       posicaoLiberada: true,
@@ -36,8 +40,12 @@ describe("Comando /atualizar (Sincronização e Recálculo)", () => {
       "Deve indicar que o bot está livre para comprar"
     );
     assert.ok(
-      msg.includes("USDT (dólar livre): $25.50"),
-      "Deve exibir o saldo USDT correto"
+      msg.includes("USDT: Spot 25.5000000 | Fundos 0.0000000 (Total: $25.50)"),
+      "Deve exibir o saldo USDT Spot e Fundos com 7 casas"
+    );
+    assert.ok(
+      msg.includes("SOL: Spot 0.0000000 | Fundos 0.0000000"),
+      "Deve exibir o saldo SOL com 7 casas"
     );
     assert.ok(
       msg.includes("Preço atual do SOLUSDT: $82.50"),
@@ -53,13 +61,17 @@ describe("Comando /atualizar (Sincronização e Recálculo)", () => {
     );
   });
 
-  it("deve formatar estado posicionado para venda quando o usuário tiver saldo em SOL", () => {
+  it("deve formatar estado posicionado para venda e avisar quando houver saldo em Fundos", () => {
     const dados: DadosAtualizacao = {
       symbol: "SOLUSDT",
       moeda: "SOL",
-      usdtLivre: 2.1,
-      saldoMoeda: 0.5,
-      valorMoedaUsd: 41.25,
+      usdtSpot: 2.1,
+      usdtFundos: 0,
+      usdtTotal: 2.1,
+      criptoSpot: 0.1234567,
+      criptoFundos: 0.5,
+      criptoTotal: 0.6234567,
+      valorMoedaUsd: 51.44,
       precoAtual: 82.5,
       posicaoLiberada: false,
       temCripto: true,
@@ -80,6 +92,14 @@ describe("Comando /atualizar (Sincronização e Recálculo)", () => {
     assert.ok(
       !msg.includes("Detectada venda manual"),
       "Não deve exibir aviso de venda se a posição não foi liberada"
+    );
+    assert.ok(
+      msg.includes("SOL: Spot 0.1234567 | Fundos 0.5000000 (Total: 0.6234567"),
+      "Deve exibir saldo Spot e Fundos com 7 casas"
+    );
+    assert.ok(
+      msg.includes("resgate automático para Spot"),
+      "Deve avisar sobre o resgate automático de Fundos"
     );
     assert.ok(
       msg.includes("Posicionado (Monitorando VENDA)"),

@@ -1,5 +1,6 @@
 import AlertTele from "./telegram.ts";
 import formatarMoeda from "../lib/format_moeda.ts";
+import { formatar7Casas } from "../lib/symbol.ts";
 import { saveErrorNotification } from "../database/errorNotification.ts";
 
 export interface DadosNotificacaoCompra {
@@ -43,6 +44,14 @@ export function formatarDataHoraBR(data: Date = new Date()): string {
   return `${d} às ${h}`;
 }
 
+function formatarQuantidadeNotificacao(qtd: number | string): string {
+  const num = typeof qtd === "number" ? qtd : parseFloat(String(qtd));
+  if (Number.isFinite(num)) {
+    return formatar7Casas(num);
+  }
+  return String(qtd);
+}
+
 /**
  * Monta a mensagem completa de COMPRA para o Telegram (com valor, tokens, data e hora).
  */
@@ -51,11 +60,12 @@ export function formatarNotificacaoCompra(
 ): string {
   const token = dados.symbol.replace(/USDT$/i, "");
   const dataHora = formatarDataHoraBR(dados.data ?? new Date());
+  const qtdFmt = formatarQuantidadeNotificacao(dados.quantidade);
 
   return (
     `✅ COMPRA REALIZADA\n\n` +
     `• Token: ${token} (${dados.symbol})\n` +
-    `• Quantidade de tokens: ${dados.quantidade} ${token}\n` +
+    `• Quantidade de tokens: ${qtdFmt} ${token}\n` +
     `• Preço unitário: ${formatarMoeda(dados.precoUnitario)}\n` +
     `• Valor investido: ${formatarMoeda(dados.valorUsd)}\n` +
     `• Data e hora: ${dataHora}`
@@ -68,6 +78,7 @@ export function formatarNotificacaoCompra(
 export function formatarNotificacaoVenda(dados: DadosNotificacaoVenda): string {
   const token = dados.symbol.replace(/USDT$/i, "");
   const dataHora = formatarDataHoraBR(dados.data ?? new Date());
+  const qtdFmt = formatarQuantidadeNotificacao(dados.quantidade);
   const pctLucro =
     dados.valorInvestido > 0
       ? (dados.lucroUsd / dados.valorInvestido) * 100
@@ -78,7 +89,7 @@ export function formatarNotificacaoVenda(dados: DadosNotificacaoVenda): string {
   return (
     `✅ VENDA REALIZADA\n\n` +
     `• Token: ${token} (${dados.symbol})\n` +
-    `• Quantidade de tokens: ${dados.quantidade} ${token}\n` +
+    `• Quantidade de tokens: ${qtdFmt} ${token}\n` +
     `• Preço de compra: ${formatarMoeda(dados.precoCompra)}\n` +
     `• Preço de venda: ${formatarMoeda(dados.precoVenda)}\n` +
     `• Valor investido: ${formatarMoeda(dados.valorInvestido)}\n` +

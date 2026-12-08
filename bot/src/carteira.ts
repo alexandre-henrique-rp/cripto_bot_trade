@@ -1,7 +1,14 @@
 import { httpGet } from "../../src/lib/http.ts";
 import { getBinanceCredentials } from "../../src/config/vault.ts";
 import getSpotWallet from "../../src/bank/wallet_spot.ts";
+import {
+  extrairSaldoAtivo,
+  getFundingWallet,
+} from "../../src/bank/funding.ts";
+import GET_CONFIG from "../../src/database/config.ts";
+import { salvarSaldosPar } from "../../src/database/balance.ts";
 import formatarMoeda from "../../src/lib/format_moeda.ts";
+import { formatar7Casas } from "../../src/lib/symbol.ts";
 
 export interface BalanceBinance {
   asset: string;
@@ -56,34 +63,55 @@ export function calcularItensCarteira(
 }
 
 /**
+ * Formata uma linha de ativo para exibição com precisão de 7 casas decimais.
+ */
+function formatarLinhaAtivo(item: ItemCarteira): string {
+  const qtdTxt = formatar7Casas(item.total);
+  const lockedTxt =
+    item.locked > 0
+      ? ` (disp: ${formatar7Casas(item.free)} | ordem: ${formatar7Casas(
+          item.locked
+        )})`
+      : "";
+  const usdTxt =
+    item.valorUsd !== null ? ` ≈ ${formatarMoeda(item.valorUsd)}` : "";
+  return `• ${item.asset}: ${qtdTxt}${lockedTxt}${usdTxt}`;
+}
+
+/**
  * Formata a mensagem de texto puro para exibição no Telegram.
  */
 export function formatarMensagemCarteira(
   itens: ItemCarteira[],
-  totalUsd: number
+  totalUsd: number,
+  itensFundos: ItemCarteira[] = [],
+  totalFundosUsd: number = 0
 ): string {
-  if (!itens.length) {
+  if (!itens.length && !itensFundos.length) {
     return "💼 Carteira Binance Spot\n\nNenhum ativo com saldo positivo encontrado.";
   }
 
-  const linhas = itens.map((item) => {
-    const qtdTxt = Number(item.total.toFixed(8)).toString();
-    const lockedTxt =
-      item.locked > 0
-        ? ` (disp: ${Number(item.free.toFixed(8))} | ordem: ${Number(
-            item.locked.toFixed(8)
-          )})`
-        : "";
-    const usdTxt =
-      item.valorUsd !== null ? ` ≈ ${formatarMoeda(item.valorUsd)}` : "";
-    return `• ${item.asset}: ${qtdTxt}${lockedTxt}${usdTxt}`;
-  });
+  const blocoSpot = itens.length
+    ? `💼 Carteira Binance Spot\n\n${itens.map(formatarLinhaAtivo).join("\n")}\n\n💵 Total Spot estimado: ${formatarMoeda(
+        totalUsd
+      )}`
+    : `💼 Carteira Binance Spot\n\nNenhum ativo com saldo positivo no Spot.`;
 
-  return (
-    `💼 Carteira Binance Spot\n\n` +
-    linhas.join("\n") +
-    `\n\n💵 Total estimado: ${formatarMoeda(totalUsd)}`
-  );
+  const blocoFundos = itensFundos.length
+    ? `\n\n🏦 Carteira de Fundos (Funding)\n\n${itensFundos
+        .map(formatarLinhaAtivo)
+        .join("\n")}\n\n💵 Total Fundos estimado: ${formatarMoeda(
+        totalFundosUsd
+      )}\nℹ️ Saldos em Fundos são resgatados automaticamente para Spot antes das operações.`
+    : "";
+
+  const totalGeral = totalUsd + totalFundosUsd;
+  const rodapeTotal =
+    itensFundos.length > 0
+      ? `\n\n💰 Total geral (Spot + Fundos): ${formatarMoeda(totalGeral)}`
+      : "";
+
+  return `${blocoSpot}${blocoFundos}${rodapeTotal}`;
 }
 
 /**
@@ -113,17 +141,50 @@ async function buscarMapaPrecosBinance(): Promise<Record<string, number>> {
 }
 
 /**
- * Comando /carteira — consulta todos os ativos com saldo na conta Spot da Binance.
+ * Comando /carteira — consulta todos os ativos com saldo nas contas Spot e Fundos
+ * da Binance e atualiza no banco os saldos do par ativo.
  */
 export default async function carteira(): Promise<string> {
   try {
-    const [wallet, precosMap] = await Promise.all([
+    const [wallet, fundingBalances, precosMap, config] = await Promise.all([
       getSpotWallet(),
+      getFundingWallet(),
       buscarMapaPrecosBinance(),
+      GET_CONFIG(),
     ]);
     const balances: BalanceBinance[] = wallet?.balances || [];
+    const symbol = config.symbol || process.env.SYMBOL || "SOLUSDT";
+    const moeda = symbol.replace(/USDT$/i, "");
+
+    const usdtSpot = extrairSaldoAtivo(balances, "USDT");
+    const usdtFunding = extrairSaldoAtivo(fundingBalances, "USDT");
+    const criptoSpot = extrairSaldoAtivo(balances, moeda);
+    const criptoFunding = extrairSaldoAtivo(fundingBalances, moeda);
+
+    await salvarSaldosPar(
+      symbol,
+      {
+        spotFree: usdtSpot.free,
+        spotLocked: usdtSpot.locked,
+        fundingFree: usdtFunding.free,
+      },
+      {
+        spotFree: criptoSpot.free,
+        spotLocked: criptoSpot.locked,
+        fundingFree: criptoFunding.free,
+      }
+    );
+
     const { itens, totalUsd } = calcularItensCarteira(balances, precosMap);
-    return formatarMensagemCarteira(itens, totalUsd);
+    const { itens: itensFundos, totalUsd: totalFundosUsd } =
+      calcularItensCarteira(fundingBalances, precosMap);
+
+    return formatarMensagemCarteira(
+      itens,
+      totalUsd,
+      itensFundos,
+      totalFundosUsd
+    );
   } catch (error: any) {
     return `❌ Erro ao consultar carteira na Binance: ${
       error?.message || String(error)

@@ -1,11 +1,12 @@
 export const DEFAULT_SYMBOL = "SOLUSDT";
+export const PRECISAO_SALDO = 7;
 
 /**
  * Mapa de casas decimais permitidas pelo filtro LOT_SIZE da Binance Spot
  * para os pares mais comuns.
  */
 const LOT_SIZE_DECIMALS: Record<string, number> = {
-  SOLUSDT: 2,
+  SOLUSDT: 3,
   ETHUSDT: 3,
   BTCUSDT: 5,
   BNBUSDT: 3,
@@ -78,4 +79,19 @@ export function ajustarQuantidadePorSimbolo(
 ): number {
   const casas = obterCasasDecimais(symbol);
   return ajustarQuantidade(quantidade, casas);
+}
+
+/**
+ * Trunca um saldo para 7 casas decimais (precisão adotada pelo bot para
+ * armazenamento no banco, cálculos consolidados, transferências e exibição).
+ */
+export function truncar7Casas(valor: number): number {
+  return ajustarQuantidade(valor, PRECISAO_SALDO);
+}
+
+/**
+ * Formata um número com exatamente 7 casas decimais (sem notação científica).
+ */
+export function formatar7Casas(valor: number): string {
+  return truncar7Casas(valor).toFixed(PRECISAO_SALDO);
 }

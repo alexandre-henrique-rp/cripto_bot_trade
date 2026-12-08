@@ -20,7 +20,7 @@ describe("Notificações do Telegram (Compra, Venda com Lucro e Log de Erro)", (
 
     assert.ok(msg.includes("✅ COMPRA REALIZADA"));
     assert.ok(msg.includes("• Token: SOL (SOLUSDT)"));
-    assert.ok(msg.includes("• Quantidade de tokens: 2.5 SOL"));
+    assert.ok(msg.includes("• Quantidade de tokens: 2.5000000 SOL"));
     assert.ok(msg.includes("• Preço unitário: $180.00"));
     assert.ok(msg.includes("• Valor investido: $450.00"));
     assert.ok(msg.includes("• Data e hora: 10/11/2026 às 13:30:45"));
@@ -40,7 +40,7 @@ describe("Notificações do Telegram (Compra, Venda com Lucro e Log de Erro)", (
 
     assert.ok(msg.includes("✅ VENDA REALIZADA"));
     assert.ok(msg.includes("• Token: SOL (SOLUSDT)"));
-    assert.ok(msg.includes("• Quantidade de tokens: 2 SOL"));
+    assert.ok(msg.includes("• Quantidade de tokens: 2.0000000 SOL"));
     assert.ok(msg.includes("• Preço de compra: $180.00"));
     assert.ok(msg.includes("• Preço de venda: $198.00"));
     assert.ok(msg.includes("• Valor investido: $360.00"));

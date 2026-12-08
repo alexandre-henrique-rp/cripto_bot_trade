@@ -1,5 +1,4 @@
 import newOrden from "./bank/order.ts";
-import getSpotWallet from "./bank/wallet_spot.ts";
 import POST_DB from "./database/post.ts";
 import UPDATE_DB from "./database/update.ts";
 import GET_DB from "./database/get.ts";
@@ -27,8 +26,18 @@ import { verificarProntidao } from "./config/credentials.ts";
 import {
   ajustarQuantidade,
   ajustarQuantidadePorSimbolo,
+  formatar7Casas,
+  truncar7Casas,
 } from "./lib/symbol.ts";
-import { sincronizarPosicaoExistente } from "./bank/syncPosition.ts";
+import {
+  MIN_POSICAO_USD,
+  atualizarSaldosPeriodicamente,
+  sincronizarPosicaoExistente,
+} from "./bank/syncPosition.ts";
+import {
+  consultarESalvarSaldos,
+  garantirSaldoNoSpot,
+} from "./bank/funding.ts";
 
 // Log de "em espera" no máximo 1x/minuto, para não poluir.
 let ultimoLogEspera = 0;
@@ -96,7 +105,7 @@ export default async function Controlador(currentPrice: number) {
     let walletId = walletDb?.id || "";
 
     // Se o banco local diz que não há compra aberta, verifica (a cada 60s)
-    // se já existe saldo da moeda na carteira Spot da Binance para assumir e vender.
+    // se já existe saldo da moeda na Binance (Spot + Fundos) para assumir e vender.
     if (!temCripto) {
       const sync = await sincronizarPosicaoExistente(symbol, currentPrice);
       if (sync?.assumiu) {
@@ -104,6 +113,9 @@ export default async function Controlador(currentPrice: number) {
         priceCompra = sync.precoCompra;
         walletId = sync.walletId;
       }
+    } else {
+      // Mantém os saldos (Spot + Fundos) atualizados periodicamente no banco.
+      await atualizarSaldosPeriodicamente(symbol);
     }
 
     // 3) Ajuste automático do reversal (se ligado). Só recalcula/avisa;
@@ -147,14 +159,20 @@ export default async function Controlador(currentPrice: number) {
 }
 
 async function executarCompra(symbol: string, currentPrice: number) {
-  const walletSpot = await getSpotWallet();
-  const usdt = parseFloat(
-    walletSpot?.balances.find((b: any) => b.asset === "USDT")?.free || "0"
-  );
-  if (usdt <= 2) {
-    console.log("🟡 Saldo USDT insuficiente para comprar.");
+  // 1) Verifica Spot e, se necessário, resgata USDT da carteira de Fundos (atualizando o banco).
+  const resSaldo = await garantirSaldoNoSpot("USDT", MIN_POSICAO_USD, symbol);
+  const usdt = resSaldo.disponivelNoSpot;
+
+  if (usdt < MIN_POSICAO_USD) {
+    console.log(
+      `🟡 Saldo USDT insuficiente para comprar (Spot: ${formatar7Casas(
+        usdt
+      )} | Fundos: ${formatar7Casas(resSaldo.fundingRestante)}).`
+    );
     return;
   }
+
+  // Envia a quantidade respeitando o LOT_SIZE da corretora (Binance)
   const quantidadeAjustada = ajustarQuantidadePorSimbolo(
     usdt / currentPrice,
     symbol
@@ -166,16 +184,17 @@ async function executarCompra(symbol: string, currentPrice: number) {
   const ok = await newOrden(`${quantidadeAjustada}`, "BUY", symbol);
   if (!ok) throw new Error("Falha ao executar ordem de compra");
 
-  const walletAtualizada = await getSpotWallet();
-  const moeda = symbol.replace("USDT", "");
-  const saldoReal =
-    walletAtualizada.balances.find((b: any) => b.asset === moeda)?.free || "0";
+  // 2) Atualiza os saldos pós-compra no banco SQLite
+  const saldosPos = await consultarESalvarSaldos(symbol);
+  const qtdComprada =
+    saldosPos.cripto.spotFree > 0 ? saldosPos.cripto.spotFree : quantidadeAjustada;
+  const qtdFormatada = formatar7Casas(qtdComprada);
 
   const dataCompra = new Date();
   await POST_DB({
     symbol,
     price: currentPrice,
-    quantity: saldoReal.toString(),
+    quantity: qtdFormatada,
     sellPrice: true,
     usd: usdt,
   });
@@ -183,7 +202,7 @@ async function executarCompra(symbol: string, currentPrice: number) {
   await AlertTele(
     formatarNotificacaoCompra({
       symbol,
-      quantidade: saldoReal,
+      quantidade: qtdFormatada,
       valorUsd: usdt,
       precoUnitario: currentPrice,
       data: dataCompra,
@@ -197,26 +216,43 @@ async function executarVenda(
   priceCompra: number,
   walletId: string
 ) {
-  const walletSpot = await getSpotWallet();
-  const moeda = symbol.replace("USDT", "");
-  const saldoReal = parseFloat(
-    walletSpot.balances.find((b: any) => b.asset === moeda)?.free || "0"
+  const moeda = symbol.replace(/USDT$/i, "");
+  const minCripto = truncar7Casas(MIN_POSICAO_USD / currentPrice);
+
+  // 1) Verifica Spot e, se necessário, resgata a cripto da carteira de Fundos (atualizando o banco).
+  const resSaldo = await garantirSaldoNoSpot(moeda, minCripto, symbol);
+  const quantidadeVenda = ajustarQuantidadePorSimbolo(
+    resSaldo.disponivelNoSpot,
+    symbol
   );
-  const quantidadeVenda = ajustarQuantidadePorSimbolo(saldoReal, symbol);
+
   if (quantidadeVenda <= 0) {
+    if (resSaldo.erroResgate || resSaldo.fundingRestante >= minCripto) {
+      console.log(
+        `🟡 Saldo de ${moeda} permanece em Fundos (${formatar7Casas(
+          resSaldo.fundingRestante
+        )}) aguardando resgate para Spot.`
+      );
+      return;
+    }
     console.log("🟡 Sem saldo suficiente da cripto para vender. Liberando estado de compra.");
     if (walletId) {
       await UPDATE_DB({ id: walletId, sellPrice: false });
     }
     return;
   }
+
   const ok = await newOrden(`${quantidadeVenda}`, "SELL", symbol);
   if (!ok) throw new Error("Falha ao executar ordem de venda");
+
+  // 2) Atualiza os saldos pós-venda no banco SQLite
+  await consultarESalvarSaldos(symbol);
 
   const dataVenda = new Date();
   const valorInvestido = quantidadeVenda * priceCompra;
   const valorRecebido = quantidadeVenda * currentPrice;
   const lucroUsd = valorRecebido - valorInvestido;
+  const qtdVendaFormatada = formatar7Casas(quantidadeVenda);
 
   await UPDATE_DB({ id: walletId, sellPrice: false });
   await POST_VENDA({
@@ -224,7 +260,7 @@ async function executarVenda(
     lucro: String(lucroUsd),
     valor_recebido: String(valorRecebido),
     valor_investido: String(valorInvestido),
-    quantidade: String(quantidadeVenda),
+    quantidade: qtdVendaFormatada,
     price_compra: String(priceCompra),
     price_venda: String(currentPrice),
   });
@@ -232,7 +268,7 @@ async function executarVenda(
   await AlertTele(
     formatarNotificacaoVenda({
       symbol,
-      quantidade: quantidadeVenda,
+      quantidade: qtdVendaFormatada,
       precoCompra: priceCompra,
       precoVenda: currentPrice,
       valorInvestido,

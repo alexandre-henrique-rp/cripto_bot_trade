@@ -1,15 +1,21 @@
 import crypto from "crypto";
 import { httpGet } from "../lib/http.ts";
 import { getBinanceCredentials } from "../config/vault.ts";
-import getSpotWallet from "./wallet_spot.ts";
 import POST_DB from "../database/post.ts";
 import UPDATE_DB from "../database/update.ts";
 import GET_DB from "../database/get.ts";
 import AlertTele from "../sms/telegram.ts";
 import formatarMoeda from "../lib/format_moeda.ts";
-import { ajustarQuantidadePorSimbolo } from "../lib/symbol.ts";
-
+import {
+  ajustarQuantidadePorSimbolo,
+  formatar7Casas,
+  truncar7Casas,
+} from "../lib/symbol.ts";
 import { getMonitorState, setMonitorState } from "../database/monitorState.ts";
+import {
+  consultarESalvarSaldos,
+  type SaldosConsolidados,
+} from "./funding.ts";
 
 // Valor mínimo em USD para considerar que existe uma posição real na carteira
 // (ignora "poeira" / frações residuais que a Binance não permite vender).
@@ -18,6 +24,7 @@ export const MIN_POSICAO_USD = 5;
 // Intervalo mínimo entre verificações automáticas de saldo na Binance (60s),
 // para não fazer chamadas REST a cada tick do WebSocket.
 let ultimaVerificacaoMs = 0;
+let ultimaAtualizacaoSaldosMs = 0;
 const INTERVALO_SYNC_MS = 60 * 1000;
 
 export interface TradeBinance {
@@ -61,19 +68,32 @@ export function validarPrecoManual(
 }
 
 /**
- * Avalia se o saldo da moeda na carteira Spot configura uma posição válida
+ * Avalia se o saldo da moeda na carteira configura uma posição válida
  * para ser assumida pelo bot.
  */
 export function avaliarPosicaoCarteira(
   saldoLivre: number,
   symbol: string,
   precoAtual: number
-): { assumir: boolean; quantidadeAjustada: number; valorEstimadoUsd: number } {
+): {
+  assumir: boolean;
+  quantidadeAjustada: number;
+  quantidadePrecisao7: number;
+  valorEstimadoUsd: number;
+} {
+  const quantidadePrecisao7 = truncar7Casas(saldoLivre);
   const quantidadeAjustada = ajustarQuantidadePorSimbolo(saldoLivre, symbol);
-  const valorEstimadoUsd = Number((quantidadeAjustada * precoAtual).toFixed(2));
+  const valorEstimadoUsd = Number((quantidadePrecisao7 * precoAtual).toFixed(2));
   const assumir =
-    quantidadeAjustada > 0 && valorEstimadoUsd >= MIN_POSICAO_USD;
-  return { assumir, quantidadeAjustada, valorEstimadoUsd };
+    quantidadePrecisao7 > 0 &&
+    quantidadeAjustada > 0 &&
+    valorEstimadoUsd >= MIN_POSICAO_USD;
+  return {
+    assumir,
+    quantidadeAjustada,
+    quantidadePrecisao7,
+    valorEstimadoUsd,
+  };
 }
 
 /**
@@ -115,10 +135,27 @@ export interface ResultadoSync {
   quantidade: number;
   precoCompra: number;
   walletId: string;
+  saldos?: SaldosConsolidados;
 }
 
 /**
- * Verifica na Binance se já existe saldo da cripto quando o banco local diz
+ * Atualiza os saldos Spot e Fundos no banco periodicamente (throttle de 60s),
+ * garantindo que qualquer depósito, transferência ou venda manual reflita no banco.
+ */
+export async function atualizarSaldosPeriodicamente(
+  symbol: string,
+  forcar: boolean = false
+): Promise<SaldosConsolidados | null> {
+  const agora = Date.now();
+  if (!forcar && agora - ultimaAtualizacaoSaldosMs < INTERVALO_SYNC_MS) {
+    return null;
+  }
+  ultimaAtualizacaoSaldosMs = agora;
+  return consultarESalvarSaldos(symbol);
+}
+
+/**
+ * Verifica na Binance (Spot + Fundos) se já existe saldo da cripto quando o banco local diz
  * que não há compra em aberto. Se encontrar saldo relevante, importa para a
  * tabela Wallet para que o bot passe a monitorar a VENDA daquele saldo.
  * Se não houver saldo mas o banco tinha compra aberta (venda manual na Binance),
@@ -135,14 +172,12 @@ export async function sincronizarPosicaoExistente(
     return null;
   }
   ultimaVerificacaoMs = agora;
+  ultimaAtualizacaoSaldosMs = agora;
 
-  const walletSpot = await getSpotWallet();
-  const moeda = symbol.replace("USDT", "");
-  const saldoLivre = parseFloat(
-    walletSpot?.balances?.find((b: any) => b.asset === moeda)?.free || "0"
-  );
+  const saldos = await consultarESalvarSaldos(symbol);
+  const saldoTotal = saldos.cripto.totalFree;
 
-  const avaliacao = avaliarPosicaoCarteira(saldoLivre, symbol, currentPrice);
+  const avaliacao = avaliarPosicaoCarteira(saldoTotal, symbol, currentPrice);
   if (!avaliacao.assumir) {
     // Se o banco local achava que tinha cripto comprada, mas o saldo na Binance é < MIN_POSICAO_USD,
     // significa que a moeda foi vendida manualmente na Binance!
@@ -162,9 +197,10 @@ export async function sincronizarPosicaoExistente(
     return {
       assumiu: false,
       posicaoLiberada,
-      quantidade: avaliacao.quantidadeAjustada,
+      quantidade: avaliacao.quantidadePrecisao7,
       precoCompra: 0,
       walletId: "",
+      saldos,
     };
   }
 
@@ -185,7 +221,10 @@ export async function sincronizarPosicaoExistente(
       ? precoManual
       : await buscarUltimoPrecoCompraBinance(symbol, currentPrice);
 
-  const usdInvestido = Number((avaliacao.quantidadeAjustada * precoCompra).toFixed(2));
+  const usdInvestido = Number(
+    (avaliacao.quantidadePrecisao7 * precoCompra).toFixed(2)
+  );
+  const qtdFormatada = formatar7Casas(avaliacao.quantidadePrecisao7);
 
   // Verifica se já existe registro aberto para atualizar ou cria um novo.
   const walletAtual = await GET_DB(symbol);
@@ -200,7 +239,7 @@ export async function sincronizarPosicaoExistente(
       id: walletAtual.id,
       symbol,
       price: precoCompra,
-      quantity: String(avaliacao.quantidadeAjustada),
+      quantity: qtdFormatada,
       usd: usdInvestido,
       sellPrice: true,
     });
@@ -208,26 +247,34 @@ export async function sincronizarPosicaoExistente(
     const salvo = await POST_DB({
       symbol,
       price: precoCompra,
-      quantity: String(avaliacao.quantidadeAjustada),
+      quantity: qtdFormatada,
       usd: usdInvestido,
       sellPrice: true,
     });
     walletId = salvo?.id || "";
   }
 
+  const origemDetalhe =
+    saldos.cripto.fundingFree > 0
+      ? ` (Spot: ${formatar7Casas(saldos.cripto.spotFree)} | Fundos: ${formatar7Casas(
+          saldos.cripto.fundingFree
+        )})`
+      : "";
+
   await AlertTele(
-    `🔄 *Posição existente assumida da Binance!*\n` +
+    `🔄 Posição existente assumida da Binance!\n` +
       `Moeda: ${symbol}\n` +
-      `Quantidade: ${avaliacao.quantidadeAjustada}\n` +
+      `Quantidade: ${qtdFormatada}${origemDetalhe}\n` +
       `Preço base de compra: ${formatarMoeda(precoCompra)}\n` +
       `Valor estimado: ${formatarMoeda(usdInvestido)}\n` +
-      `O bot agora está monitorando o momento de *VENDA* para esse saldo.`
+      `O bot agora está monitorando o momento de VENDA para esse saldo.`
   );
 
   return {
     assumiu: true,
-    quantidade: avaliacao.quantidadeAjustada,
+    quantidade: avaliacao.quantidadePrecisao7,
     precoCompra,
     walletId,
+    saldos,
   };
 }
