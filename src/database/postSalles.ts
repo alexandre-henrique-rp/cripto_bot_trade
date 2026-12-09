@@ -1,8 +1,6 @@
-import { PrismaClient } from "@prisma/client";
+import { prisma as Prisma } from "./prisma.ts";
 import { saveErrorNotification } from "./errorNotification.ts";
 import AlertTele from "../sms/telegram.ts";
-
-const Prisma = new PrismaClient();
 
 interface Sales {
   symbol: string | null;

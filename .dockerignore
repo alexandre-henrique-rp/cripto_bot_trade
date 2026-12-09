@@ -11,6 +11,5 @@ npm-debug.log
 *.db-wal
 *.db-shm
 prisma/db
-prisma/migrations
 bot/error
 README.md

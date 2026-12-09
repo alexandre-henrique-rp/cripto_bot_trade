@@ -1,6 +1,4 @@
-import { PrismaClient } from "@prisma/client";
-
-const Prisma = new PrismaClient();
+import { prisma as Prisma } from "./prisma.ts";
 
 export type Phase = "IDLE" | "MONITOR_BUY" | "MONITOR_SELL";
 

@@ -76,7 +76,7 @@ Bot.use(async (ctx, next) => {
 
   if (!esperado) {
     console.warn(
-      `⚠️ [telegram] Mensagem ignorada (chat=${chatAtual}): CHAT_ID não está definido nas variáveis de ambiente do Coolify. Configure CHAT_ID=${chatAtual}`
+      `⚠️ [telegram] Mensagem ignorada (chat=${chatAtual}): CHAT_ID não está definido nas variáveis de ambiente. Configure CHAT_ID=${chatAtual}`
     );
     return;
   }
@@ -85,7 +85,7 @@ Bot.use(async (ctx, next) => {
   // for igual ao CHAT_ID configurado (ex: falando no privado ou grupo).
   if (chatAtual !== esperado && fromId !== esperado) {
     console.warn(
-      `⚠️ [telegram] Mensagem ignorada: veio de chat=${chatAtual} (from=${fromId}), mas CHAT_ID configurado no Coolify é "${esperado}". Se este chat for o seu, atualize CHAT_ID=${chatAtual} no Coolify.`
+      `⚠️ [telegram] Mensagem ignorada: veio de chat=${chatAtual} (from=${fromId}), mas CHAT_ID configurado é "${esperado}". Se este chat for o seu, atualize CHAT_ID=${chatAtual} nas variáveis de ambiente.`
     );
     return;
   }
@@ -254,7 +254,7 @@ Bot.command("auto_reversal", async (ctx) =>
     return reply(
       ctx,
       v === "on"
-        ? "✅ Auto-ajuste do reversal LIGADO (faixa 2%–10%, avisa ao mudar)."
+        ? "✅ Auto-ajuste do reversal LIGADO (faixa 0.5%–10%, avisa ao mudar)."
         : "✅ Auto-ajuste do reversal DESLIGADO."
     );
   })
@@ -265,7 +265,7 @@ Bot.command("auto_reversal", async (ctx) =>
 async function iniciarBot(tentativa = 1): Promise<void> {
   if (!token) {
     console.error(
-      "❌ [telegram] BOT_TOKEN não está definido! Configure BOT_TOKEN nas variáveis de ambiente do Coolify."
+      "❌ [telegram] BOT_TOKEN não está definido! Configure BOT_TOKEN nas variáveis de ambiente (.env)."
     );
     return;
   }
@@ -284,7 +284,7 @@ async function iniciarBot(tentativa = 1): Promise<void> {
       try {
         await Bot.telegram.sendMessage(
           allowedChat,
-          `🤖 Bot @${me.username} conectado no Coolify!\nEnvie /verificar para checar as credenciais ou /ajuda para ver os comandos.`
+          `🤖 Bot @${me.username} conectado e pronto!\nEnvie /verificar para checar as credenciais ou /ajuda para ver os comandos.`
         );
         console.log(
           `📨 [telegram] Mensagem de boas-vindas enviada com sucesso para CHAT_ID=${allowedChat}`

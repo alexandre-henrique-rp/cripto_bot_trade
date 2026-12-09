@@ -1,9 +1,7 @@
 
-import { PrismaClient } from "@prisma/client";
+import { prisma as Prisma } from "./prisma.ts";
 import AlertTele from "../sms/telegram.ts";
 import { saveErrorNotification } from "./errorNotification.ts";
-
-const Prisma = new PrismaClient();
 
 interface Wallet {
   id: string;
@@ -11,7 +9,7 @@ interface Wallet {
   price?: number | null;
   quantity?: string | null;
   usd?: number | null;
-  sellPrice: boolean;
+  sellPrice?: boolean;
 }
 /**
  * Atualizar o valor atual de uma criptomoeda, considerando a quantidade.
@@ -23,11 +21,12 @@ interface Wallet {
  */
 export default async function UPDATE_DB(wallet: Wallet): Promise<Wallet | null> {
   try {
+    const { id, ...dados } = wallet;
     const result = await Prisma.wallet.update({
       where: {
-        id: wallet.id,
+        id,
       },
-      data: wallet,
+      data: dados,
     });
     console.log(result);
     return result;

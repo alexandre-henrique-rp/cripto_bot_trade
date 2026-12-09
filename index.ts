@@ -55,8 +55,9 @@ function conectarWebSocket() {
   ws.on("message", async (ev) => {
     try {
       const Obj = JSON.parse(ev.toString());
-      if (Obj && Obj.s && Obj.a) {
-        const valor_atual = parseFloat(Obj.a);
+      if (Obj && Obj.s && (Obj.c || Obj.a)) {
+        const valorRaw = Obj.c ?? Obj.a;
+        const valor_atual = parseFloat(valorRaw);
         if (!Number.isFinite(valor_atual) || valor_atual <= 0) {
           return;
         }

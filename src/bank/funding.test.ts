@@ -9,13 +9,43 @@ import {
   garantirSaldoNoSpot,
   type SaldosConsolidados,
 } from "./funding.ts";
+import { parsearPosicoesEarnFlexible } from "./earn.ts";
 
 function criarSaldosMock(
   spotUsdt: number,
   fundosUsdt: number,
   spotSol: number,
-  fundosSol: number
+  fundosSol: number,
+  earnUsdt: number = 0,
+  earnSol: number = 0
 ): SaldosConsolidados {
+  const earnPositions = parsearPosicoesEarnFlexible([
+    ...(earnUsdt > 0
+      ? [
+          {
+            asset: "USDT",
+            productId: "USDT001",
+            totalAmount: String(earnUsdt),
+            collateralAmount: "0",
+            canRedeem: true,
+            autoSubscribe: true,
+          },
+        ]
+      : []),
+    ...(earnSol > 0
+      ? [
+          {
+            asset: "SOL",
+            productId: "SOL001",
+            totalAmount: String(earnSol),
+            collateralAmount: "0",
+            canRedeem: true,
+            autoSubscribe: true,
+          },
+        ]
+      : []),
+  ]);
+
   return {
     symbol: "SOLUSDT",
     moeda: "SOL",
@@ -23,20 +53,23 @@ function criarSaldosMock(
       spotFree: spotUsdt,
       spotLocked: 0,
       fundingFree: fundosUsdt,
-      totalFree: Number((spotUsdt + fundosUsdt).toFixed(7)),
+      earnFree: earnUsdt,
+      totalFree: Number((spotUsdt + fundosUsdt + earnUsdt).toFixed(7)),
     },
     cripto: {
       spotFree: spotSol,
       spotLocked: 0,
       fundingFree: fundosSol,
-      totalFree: Number((spotSol + fundosSol).toFixed(7)),
+      earnFree: earnSol,
+      totalFree: Number((spotSol + fundosSol + earnSol).toFixed(7)),
     },
     spotBalances: [],
     fundingBalances: [],
+    earnPositions,
   };
 }
 
-describe("Carteira de Fundos e Resgate Automático (Funding -> Spot)", () => {
+describe("Carteiras Spot + Simple Earn + Fundos e Resgate Automático", () => {
   it("deve extrair corretamente a URL base para endpoints SAPI", () => {
     assert.equal(
       extrairBaseSapi("https://api.binance.com/api"),
@@ -85,35 +118,49 @@ describe("Carteira de Fundos e Resgate Automático (Funding -> Spot)", () => {
     });
   });
 
-  it("deve consultar Spot e Fundos e salvar saldos com 7 casas no banco", async () => {
+  it("deve consultar Spot, Simple Earn e Fundos (cenário real do print) e salvar no banco", async () => {
     let salvoNoBanco: any = null;
     const res = await consultarESalvarSaldos("SOLUSDT", {
       fetchSpot: async () => ({
-        balances: [
-          { asset: "USDT", free: "10.12345678", locked: "0" },
-          { asset: "SOL", free: "0.12345678", locked: "0.00000015" },
-        ],
+        balances: [],
       }),
-      fetchFunding: async () => [
-        { asset: "USDT", free: "5.00000019" },
-        { asset: "SOL", free: "0.50000009" },
-      ],
+      fetchFunding: async () => [],
+      fetchEarn: async () =>
+        parsearPosicoesEarnFlexible([
+          {
+            asset: "USDT",
+            productId: "USDT001",
+            totalAmount: "20.15316182",
+            collateralAmount: "0",
+            canRedeem: true,
+            autoSubscribe: true,
+          },
+          {
+            asset: "SOL",
+            productId: "SOL001",
+            totalAmount: "0.00674749",
+            collateralAmount: "0",
+            canRedeem: true,
+            autoSubscribe: true,
+          },
+        ]),
       salvarNoBanco: async (symbol, usdt, cripto) => {
         salvoNoBanco = { symbol, usdt, cripto };
         return {} as any;
       },
     });
 
-    assert.equal(res.usdt.spotFree, 10.1234567);
-    assert.equal(res.usdt.fundingFree, 5.0000001);
-    assert.equal(res.usdt.totalFree, 15.1234568);
-    assert.equal(res.cripto.spotFree, 0.1234567);
-    assert.equal(res.cripto.spotLocked, 0.0000001);
-    assert.equal(res.cripto.fundingFree, 0.5);
+    assert.equal(res.usdt.spotFree, 0);
+    assert.equal(res.usdt.earnFree, 20.1531618);
+    assert.equal(res.usdt.totalFree, 20.1531618);
+    assert.equal(res.usdt.autoSubscribe, true);
+    assert.equal(res.cripto.earnFree, 0.0067474);
+    assert.equal(res.cripto.totalFree, 0.0067474);
     assert.equal(salvoNoBanco.symbol, "SOLUSDT");
+    assert.equal(salvoNoBanco.usdt.earnFree, 20.1531618);
   });
 
-  it("não deve transferir de Fundos quando o Spot já tiver saldo suficiente", async () => {
+  it("não deve transferir de Fundos quando o Spot já tiver saldo suficiente e consolidarTudo for false", async () => {
     let transferencias = 0;
     let consultas = 0;
 
@@ -134,6 +181,35 @@ describe("Carteira de Fundos e Resgate Automático (Funding -> Spot)", () => {
     assert.equal(res.disponivelNoSpot, 12.5);
     assert.equal(res.resgatouDeFundos, false);
     assert.equal(res.fundingRestante, 8.0);
+  });
+
+  it("deve resgatar automaticamente do Simple Earn para Spot quando Spot estiver zerado", async () => {
+    let consultas = 0;
+    let ativoResgatado = "";
+
+    const res = await garantirSaldoNoSpot("USDT", 5, "SOLUSDT", {
+      consultar: async () => {
+        consultas++;
+        if (consultas === 1) {
+          return criarSaldosMock(0, 0, 0, 0, 20.1531618, 0.0067474);
+        }
+        return criarSaldosMock(20.1531618, 0, 0, 0, 0, 0.0067474);
+      },
+      resgatarEarn: async (asset, positions) => {
+        ativoResgatado = asset;
+        assert.equal(positions.length, 1);
+        return { ok: true, quantidadeResgatada: 20.1531618, redeemIds: [1] };
+      },
+      aguardarMs: async () => {},
+      consolidarTudo: true,
+    });
+
+    assert.equal(consultas, 2);
+    assert.equal(ativoResgatado, "USDT");
+    assert.equal(res.resgatouDeEarn, true);
+    assert.equal(res.quantidadeResgatadaEarn, 20.1531618);
+    assert.equal(res.disponivelNoSpot, 20.1531618);
+    assert.equal(res.earnRestante, 0);
   });
 
   it("deve resgatar de Fundos para Spot quando Spot estiver zerado e atualizar o banco", async () => {
@@ -163,6 +239,67 @@ describe("Carteira de Fundos e Resgate Automático (Funding -> Spot)", () => {
     assert.equal(res.resgatouDeFundos, true);
     assert.equal(res.disponivelNoSpot, 0.2500001);
     assert.equal(res.fundingRestante, 0);
+  });
+
+  it("deve consolidar Spot + Earn quando consolidarTudo=true e Spot tiver parte do saldo", async () => {
+    let consultas = 0;
+    let resgatesEarn = 0;
+
+    const res = await garantirSaldoNoSpot("USDT", 5, "SOLUSDT", {
+      consultar: async () => {
+        consultas++;
+        if (consultas === 1) {
+          return criarSaldosMock(10.0, 0, 0, 0, 15.0, 0);
+        }
+        return criarSaldosMock(25.0, 0, 0, 0, 0, 0);
+      },
+      resgatarEarn: async () => {
+        resgatesEarn++;
+        return { ok: true, quantidadeResgatada: 15.0, redeemIds: [99] };
+      },
+      aguardarMs: async () => {},
+      consolidarTudo: true,
+    });
+
+    assert.equal(resgatesEarn, 1);
+    assert.equal(res.resgatouDeEarn, true);
+    assert.equal(res.disponivelNoSpot, 25.0);
+  });
+
+  it("não deve tentar resgatar poeira insuficiente (ex: 0.0067474 SOL no Earn)", async () => {
+    let resgates = 0;
+
+    const res = await garantirSaldoNoSpot("SOL", 0.08, "SOLUSDT", {
+      consultar: async () => criarSaldosMock(0, 0, 0, 0, 0, 0.0067474),
+      resgatarEarn: async () => {
+        resgates++;
+        return { ok: true, quantidadeResgatada: 0.0067474, redeemIds: [1] };
+      },
+      aguardarMs: async () => {},
+      consolidarTudo: true,
+    });
+
+    assert.equal(resgates, 0);
+    assert.equal(res.resgatouDeEarn, false);
+    assert.equal(res.disponivelNoSpot, 0);
+    assert.equal(res.earnRestante, 0.0067474);
+  });
+
+  it("não deve bloquear operação quando Spot já atende ao mínimo e resgate complementar no Earn falhar", async () => {
+    const res = await garantirSaldoNoSpot("SOL", 0.08, "SOLUSDT", {
+      consultar: async () => criarSaldosMock(0, 0, 0.5, 0, 0, 0.0067474),
+      resgatarEarn: async () => ({
+        ok: false,
+        quantidadeResgatada: 0,
+        redeemIds: [],
+        erro: "Mínimo de resgate não atingido",
+      }),
+      aguardarMs: async () => {},
+      consolidarTudo: true,
+    });
+
+    assert.equal(res.disponivelNoSpot, 0.5);
+    assert.equal(res.erroResgate, undefined);
   });
 
   it("não deve tentar transferir quando não houver saldo suficiente nem em Spot nem em Fundos", async () => {

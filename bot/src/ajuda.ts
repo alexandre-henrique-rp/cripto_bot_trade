@@ -7,9 +7,9 @@ export default function ajuda(): string {
     `🤖 Comandos do Bot de Trade\n\n` +
     `📊 CONSULTA\n` +
     `/ajuda — mostra esta lista de comandos\n` +
-    `/atualizar — consulta a Binance na hora, sincroniza vendas/compras manuais e recalcula a estratégia\n` +
-    `/saldo — saldo em USDT (dólar) e na cripto do par atual\n` +
-    `/carteira — lista todas as moedas com saldo na sua carteira Binance Spot e o total em USD\n` +
+    `/atualizar — consulta a Binance na hora (Spot, Earn e Fundos), sincroniza vendas/compras manuais e recalcula a estratégia\n` +
+    `/saldo — saldo em USDT (dólar) e na cripto do par atual (Spot, Earn e Fundos)\n` +
+    `/carteira — lista todas as moedas com saldo em Spot, Simple Earn e Fundos e o total em USD\n` +
     `/media — médias da janela (máx alta, média venda, média mínima, mín) e preço atual\n` +
     `/venda — dados da última venda (data, hora, quantidade e valor em dólar)\n` +
     `/status — se o bot está rodando + lucro em 24h, 7 dias e 30 dias\n` +
@@ -28,7 +28,7 @@ export default function ajuda(): string {
     `/auto_reversal on — liga/desliga o ajuste automático (on ou off)\n\n` +
     `ℹ️ As chaves da Binance ficam no .env do servidor por segurança.\n\n` +
     `COMO O BOT DECIDE\n` +
-    `Compra: quando o preço chega perto da média mínima, ele monitora a queda e só compra quando o preço sobe o % de reversão a partir do fundo (confirmando que voltou a subir).\n` +
-    `Venda: quando o preço chega perto da média de venda, ele monitora a alta e vende quando cai o % de reversão a partir do topo, ou quando atinge a máxima.`
+    `• Compra: quando o preço entra na zona de compra (média mínima), ele acompanha a queda e só compra quando o preço sobe o % de reversão a partir do fundo (abaixo da média geral).\n` +
+    `• Venda: quando o preço entra na zona de venda (média de venda) e já cobre o preço pago + taxas, ele acompanha a alta e vende quando recua o % de reversão a partir do topo ou atinge a máxima da janela.`
   );
 }

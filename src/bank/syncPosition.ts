@@ -1,4 +1,3 @@
-import crypto from "crypto";
 import { httpGet } from "../lib/http.ts";
 import { getBinanceCredentials } from "../config/vault.ts";
 import POST_DB from "../database/post.ts";
@@ -12,6 +11,11 @@ import {
   truncar7Casas,
 } from "../lib/symbol.ts";
 import { getMonitorState, setMonitorState } from "../database/monitorState.ts";
+import {
+  assinarQueryBinance,
+  executarComRetryTimestamp,
+  obterTimestampBinance,
+} from "./binanceAuth.ts";
 import {
   consultarESalvarSaldos,
   type SaldosConsolidados,
@@ -69,7 +73,7 @@ export function validarPrecoManual(
 
 /**
  * Avalia se o saldo da moeda na carteira configura uma posição válida
- * para ser assumida pelo bot.
+ * para ser assumida pelo bot (separando posições reais de poeira < $5).
  */
 export function avaliarPosicaoCarteira(
   saldoLivre: number,
@@ -77,6 +81,7 @@ export function avaliarPosicaoCarteira(
   precoAtual: number
 ): {
   assumir: boolean;
+  ehPoeira: boolean;
   quantidadeAjustada: number;
   quantidadePrecisao7: number;
   valorEstimadoUsd: number;
@@ -88,8 +93,10 @@ export function avaliarPosicaoCarteira(
     quantidadePrecisao7 > 0 &&
     quantidadeAjustada > 0 &&
     valorEstimadoUsd >= MIN_POSICAO_USD;
+  const ehPoeira = quantidadePrecisao7 > 0 && !assumir;
   return {
     assumir,
+    ehPoeira,
     quantidadeAjustada,
     quantidadePrecisao7,
     valorEstimadoUsd,
@@ -110,18 +117,21 @@ async function buscarUltimoPrecoCompraBinance(
   if (!apiKey || !secretKey) return fallbackPrice;
 
   try {
-    const timestamp = Date.now();
-    const queryString = `symbol=${symbol}&limit=20&timestamp=${timestamp}`;
-    const signature = crypto
-      .createHmac("sha256", secretKey)
-      .update(queryString)
-      .digest("hex");
-
-    const response = await httpGet(`${baseUrl}/v3/myTrades`, {
-      headers: { "X-MBX-APIKEY": apiKey },
-      params: { symbol, limit: 20, timestamp, signature },
-      timeout: 10000,
-    });
+    const response = await executarComRetryTimestamp(async () => {
+      const signedQs = assinarQueryBinance(
+        {
+          symbol,
+          limit: 20,
+          timestamp: obterTimestampBinance(),
+          recvWindow: 60000,
+        },
+        secretKey
+      );
+      return httpGet(`${baseUrl}/v3/myTrades?${signedQs}`, {
+        headers: { "X-MBX-APIKEY": apiKey },
+        timeout: 10000,
+      });
+    }, baseUrl);
 
     return extrairPrecoUltimaCompra(response.data, fallbackPrice);
   } catch {
@@ -131,7 +141,9 @@ async function buscarUltimoPrecoCompraBinance(
 
 export interface ResultadoSync {
   assumiu: boolean;
+  jaEstavaPosicionada?: boolean;
   posicaoLiberada?: boolean;
+  ehPoeira?: boolean;
   quantidade: number;
   precoCompra: number;
   walletId: string;
@@ -139,7 +151,7 @@ export interface ResultadoSync {
 }
 
 /**
- * Atualiza os saldos Spot e Fundos no banco periodicamente (throttle de 60s),
+ * Atualiza os saldos Spot, Earn e Fundos no banco periodicamente (throttle de 60s),
  * garantindo que qualquer depósito, transferência ou venda manual reflita no banco.
  */
 export async function atualizarSaldosPeriodicamente(
@@ -155,11 +167,11 @@ export async function atualizarSaldosPeriodicamente(
 }
 
 /**
- * Verifica na Binance (Spot + Fundos) se já existe saldo da cripto quando o banco local diz
- * que não há compra em aberto. Se encontrar saldo relevante, importa para a
- * tabela Wallet para que o bot passe a monitorar a VENDA daquele saldo.
- * Se não houver saldo mas o banco tinha compra aberta (venda manual na Binance),
- * libera o banco e reseta para monitorar nova COMPRA.
+ * Verifica na Binance (Spot + Simple Earn + Fundos) se já existe saldo da cripto quando o
+ * banco local diz que não há compra em aberto, ou se a posição local já foi liquidada.
+ * - Se encontrar saldo >= $5 e não havia posição aberta, assume para monitorar VENDA.
+ * - Se já havia posição aberta e continua >= $5 (sem precoManual), preserva o preço original.
+ * - Se o saldo caiu para < $5 (zerado ou apenas poeira), libera o banco e reseta para IDLE.
  */
 export async function sincronizarPosicaoExistente(
   symbol: string,
@@ -178,10 +190,14 @@ export async function sincronizarPosicaoExistente(
   const saldoTotal = saldos.cripto.totalFree;
 
   const avaliacao = avaliarPosicaoCarteira(saldoTotal, symbol, currentPrice);
+  const walletAtual = await GET_DB(symbol);
+  const mesmaMoeda =
+    !walletAtual?.symbol ||
+    walletAtual.symbol.toUpperCase() === symbol.toUpperCase();
+
   if (!avaliacao.assumir) {
     // Se o banco local achava que tinha cripto comprada, mas o saldo na Binance é < MIN_POSICAO_USD,
-    // significa que a moeda foi vendida manualmente na Binance!
-    const walletAtual = await GET_DB(symbol);
+    // significa que a moeda foi vendida manualmente na Binance ou restou apenas poeira!
     let posicaoLiberada = false;
     if (walletAtual?.id && walletAtual.sellPrice === true) {
       await UPDATE_DB({ id: walletAtual.id, sellPrice: false });
@@ -192,11 +208,25 @@ export async function sincronizarPosicaoExistente(
         lastPrice: currentPrice,
       });
       posicaoLiberada = true;
+
+      if (!forcarVerificacao) {
+        const moeda = symbol.replace(/USDT$/i, "");
+        await AlertTele(
+          `ℹ️ Posição de ${moeda} liberada automaticamente.\n` +
+            `Saldo atual (Spot + Earn + Fundos): ${formatar7Casas(
+              avaliacao.quantidadePrecisao7
+            )} ${moeda} (≈ ${formatarMoeda(avaliacao.valorEstimadoUsd)}, abaixo do mínimo de ${formatarMoeda(
+              MIN_POSICAO_USD
+            )}).\n` +
+            `O bot voltou a monitorar oportunidade de COMPRA.`
+        );
+      }
     }
 
     return {
       assumiu: false,
       posicaoLiberada,
+      ehPoeira: avaliacao.ehPoeira,
       quantidade: avaliacao.quantidadePrecisao7,
       precoCompra: 0,
       walletId: "",
@@ -216,6 +246,35 @@ export async function sincronizarPosicaoExistente(
     }
   }
 
+  // Se já existe posição aberta para a mesma moeda e o usuário não forçou preço manual,
+  // preserva o preço de compra original no banco sem gerar alerta duplicado.
+  if (
+    walletAtual?.id &&
+    walletAtual.sellPrice === true &&
+    mesmaMoeda &&
+    precoManual === undefined
+  ) {
+    const qtdFormatadaAtual = formatar7Casas(avaliacao.quantidadePrecisao7);
+    if (walletAtual.quantity !== qtdFormatadaAtual) {
+      const precoBase = walletAtual.price || currentPrice;
+      await UPDATE_DB({
+        id: walletAtual.id,
+        quantity: qtdFormatadaAtual,
+        usd: Number((avaliacao.quantidadePrecisao7 * precoBase).toFixed(2)),
+      });
+    }
+
+    return {
+      assumiu: false,
+      jaEstavaPosicionada: true,
+      ehPoeira: false,
+      quantidade: avaliacao.quantidadePrecisao7,
+      precoCompra: walletAtual.price || currentPrice,
+      walletId: walletAtual.id,
+      saldos,
+    };
+  }
+
   const precoCompra =
     precoManual && precoManual > 0
       ? precoManual
@@ -226,8 +285,6 @@ export async function sincronizarPosicaoExistente(
   );
   const qtdFormatada = formatar7Casas(avaliacao.quantidadePrecisao7);
 
-  // Verifica se já existe registro aberto para atualizar ou cria um novo.
-  const walletAtual = await GET_DB(symbol);
   let walletId = walletAtual?.id || "";
 
   if (
@@ -254,12 +311,18 @@ export async function sincronizarPosicaoExistente(
     walletId = salvo?.id || "";
   }
 
+  const partesOrigem: string[] = [];
+  if (saldos.cripto.spotFree > 0) {
+    partesOrigem.push(`Spot: ${formatar7Casas(saldos.cripto.spotFree)}`);
+  }
+  if ((saldos.cripto.earnFree ?? 0) > 0) {
+    partesOrigem.push(`Earn: ${formatar7Casas(saldos.cripto.earnFree ?? 0)}`);
+  }
+  if (saldos.cripto.fundingFree > 0) {
+    partesOrigem.push(`Fundos: ${formatar7Casas(saldos.cripto.fundingFree)}`);
+  }
   const origemDetalhe =
-    saldos.cripto.fundingFree > 0
-      ? ` (Spot: ${formatar7Casas(saldos.cripto.spotFree)} | Fundos: ${formatar7Casas(
-          saldos.cripto.fundingFree
-        )})`
-      : "";
+    partesOrigem.length > 0 ? ` (${partesOrigem.join(" | ")})` : "";
 
   await AlertTele(
     `🔄 Posição existente assumida da Binance!\n` +
@@ -272,6 +335,7 @@ export async function sincronizarPosicaoExistente(
 
   return {
     assumiu: true,
+    ehPoeira: false,
     quantidade: avaliacao.quantidadePrecisao7,
     precoCompra,
     walletId,

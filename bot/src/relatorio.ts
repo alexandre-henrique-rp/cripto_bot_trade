@@ -2,7 +2,10 @@ import GET_DB from "../../src/database/get.ts";
 import GET_CONFIG from "../../src/database/config.ts";
 import getCurrentPrice from "../../src/bank/currentPrice.ts";
 import formatarMoeda from "../../src/lib/format_moeda.ts";
+import { formatar7Casas } from "../../src/lib/symbol.ts";
 import { obterMedias } from "../../src/analise/medias.ts";
+import { FATOR_MIN_LUCRO_VENDA } from "../../src/analise/estrategia.ts";
+import { formatarDataHoraBR } from "../../src/sms/notificacoes.ts";
 
 export default async function relatorio(): Promise<{
   data: string | null;
@@ -14,6 +17,7 @@ export default async function relatorio(): Promise<{
     const walletDb = await GET_DB(symbolAtivo);
     const symbol =
       configDb.symbol || process.env.SYMBOL || walletDb.symbol || "SOLUSDT";
+    const moeda = symbol.replace(/USDT$/i, "");
     const mesmaMoeda =
       !walletDb?.symbol ||
       walletDb.symbol.toUpperCase() === symbol.toUpperCase();
@@ -24,7 +28,7 @@ export default async function relatorio(): Promise<{
       ? new Date(walletDb.createdAt)
       : new Date();
 
-    // Alvo de venda agora vem da estratégia (média de venda da janela).
+    // Alvo de venda vem da estratégia (média de venda da janela).
     const medias = await obterMedias(
       symbol,
       configDb.analysis_window_days || 1
@@ -47,17 +51,17 @@ export default async function relatorio(): Promise<{
       !mesmaMoeda
     ) {
       const refCompra = medias
-        ? `\n• Referência de compra (média mínima): ${formatarMoeda(
+        ? `\n• Zona de compra (média mínima): ${formatarMoeda(
             medias.mediaMinima
-          )}\n• Referência de venda (média de venda): ${formatarMoeda(
+          )}\n• Zona de venda (média de venda): ${formatarMoeda(
             medias.mediaVenda
           )}`
         : "\n(ainda coletando dados do CoinMarketCap para calcular as médias)";
       return {
         error:
-          `ℹ️ Nenhuma compra em aberto.\nCotação atual: ${formatarMoeda(
-            precoAtual
-          )} para ${symbol.replace("USDT", "")}.` + refCompra,
+          `ℹ️ Nenhuma compra em aberto para ${symbol}.\n` +
+          `• Cotação atual de ${moeda}: ${formatarMoeda(precoAtual)}` +
+          refCompra,
         data: null,
       };
     }
@@ -65,22 +69,27 @@ export default async function relatorio(): Promise<{
     const valorAtual = quantity * precoAtual;
     const resultadoFinal = valorAtual - usd;
     const resultadoPercentual = usd > 0 ? (resultadoFinal / usd) * 100 : 0;
+    const sinal = resultadoFinal >= 0 ? "+" : "";
+    const iconeResultado = resultadoFinal >= 0 ? "📈" : "📉";
+    const precoMinSemPrejuizo = priceCompra * FATOR_MIN_LUCRO_VENDA;
 
     const msg =
-      `📊 *Relatório de Operação*\n\n` +
-      `• *Símbolo:* ${symbol}\n` +
-      `• *Data da compra:* ${dateCompra.toLocaleDateString(
-        "pt-BR"
-      )} às ${dateCompra.toLocaleTimeString("pt-BR")}\n` +
-      `• *Quantidade comprada:* ${quantity}\n` +
-      `• *Preço de compra:* ${formatarMoeda(priceCompra)}\n` +
-      `• *Valor investido:* ${formatarMoeda(usd)}\n` +
-      `• *Alvo de venda (média de venda):* ${formatarMoeda(priceVendaAlvo)}\n` +
-      `• *Cotação atual:* ${formatarMoeda(precoAtual)}\n` +
-      `• *Valor se vendesse agora:* ${formatarMoeda(valorAtual)}\n` +
-      `• *Ganho/Perda:* ${formatarMoeda(
+      `📊 RELATÓRIO DA POSIÇÃO ATUAL (${symbol})\n\n` +
+      `• Data da compra: ${formatarDataHoraBR(dateCompra)}\n` +
+      `• Quantidade em carteira: ${formatar7Casas(quantity)} ${moeda}\n` +
+      `• Preço pago na compra: ${formatarMoeda(priceCompra)}\n` +
+      `• Valor investido: ${formatarMoeda(usd)}\n` +
+      `• Mínimo sem prejuízo (com taxas): ${formatarMoeda(
+        precoMinSemPrejuizo
+      )}\n` +
+      `• Alvo inicial de venda (média de venda): ${formatarMoeda(
+        priceVendaAlvo
+      )}\n` +
+      `• Cotação atual: ${formatarMoeda(precoAtual)}\n` +
+      `• Valor se vendesse agora: ${formatarMoeda(valorAtual)}\n` +
+      `• ${iconeResultado} Resultado estimado: ${sinal}${formatarMoeda(
         resultadoFinal
-      )} (${resultadoPercentual.toFixed(2)}%)\n`;
+      )} (${sinal}${resultadoPercentual.toFixed(2)}%)`;
 
     return { data: msg, error: null };
   } catch (error: any) {

@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import { httpPost } from "../lib/http.ts";
 import { getBinanceCredentials } from "../config/vault.ts";
 import getSpotWallet from "./wallet_spot.ts";
@@ -10,6 +9,22 @@ import {
 } from "../lib/symbol.ts";
 import AlertTele from "../sms/telegram.ts";
 import { notificarErroTelegram } from "../sms/notificacoes.ts";
+import {
+  assinarQueryBinance,
+  executarComRetryTimestamp,
+  extrairBaseSapi,
+  isErroPermissaoBinance,
+  obterTimestampBinance,
+} from "./binanceAuth.ts";
+import {
+  extrairSaldoEarnAtivo,
+  getSimpleEarnFlexiblePositions,
+  resgatarSimpleEarnParaSpot,
+  type EarnFlexiblePosition,
+  type ResultadoResgateEarn,
+} from "./earn.ts";
+
+export { extrairBaseSapi, assinarQueryBinance };
 
 export interface FundingBalanceItem {
   asset: string;
@@ -32,6 +47,9 @@ export interface SaldoParAtivo {
   spotFree: number;
   spotLocked: number;
   fundingFree: number;
+  earnFree: number;
+  earnLocked?: number;
+  autoSubscribe?: boolean;
   totalFree: number;
 }
 
@@ -42,19 +60,25 @@ export interface SaldosConsolidados {
   cripto: SaldoParAtivo;
   spotBalances: any[];
   fundingBalances: FundingBalanceItem[];
+  earnPositions: EarnFlexiblePosition[];
 }
 
 export interface ResultadoGarantiaSpot {
   disponivelNoSpot: number;
   resgatouDeFundos: boolean;
+  resgatouDeEarn: boolean;
   quantidadeResgatada: number;
+  quantidadeResgatadaFundos: number;
+  quantidadeResgatadaEarn: number;
   fundingRestante: number;
+  earnRestante: number;
   erroResgate?: string;
 }
 
 export interface ConsultarSaldosDeps {
   fetchSpot?: () => Promise<any>;
   fetchFunding?: (asset?: string) => Promise<FundingBalanceItem[]>;
+  fetchEarn?: () => Promise<EarnFlexiblePosition[]>;
   salvarNoBanco?: typeof salvarSaldosPar;
 }
 
@@ -64,42 +88,14 @@ export interface GarantirSaldoDeps {
     asset: string,
     quantidade: number
   ) => Promise<ResultadoTransferencia>;
+  resgatarEarn?: (
+    asset: string,
+    positions: EarnFlexiblePosition[]
+  ) => Promise<ResultadoResgateEarn>;
   aguardarMs?: (ms: number) => Promise<void>;
-}
-
-/**
- * Converte uma URL de API (ex: https://api.binance.com/api) para a base SAPI
- * (ex: https://api.binance.com).
- */
-export function extrairBaseSapi(apiUrl?: string): string {
-  const fallback = "https://api.binance.com";
-  if (!apiUrl || !apiUrl.trim()) return fallback;
-  try {
-    return new URL(apiUrl.trim()).origin || fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-/**
- * Monta query string em ordem determinística e assina com HMAC-SHA256.
- */
-export function assinarQueryBinance(
-  params: Record<string, string | number>,
-  secretKey: string
-): string {
-  const search = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null) {
-      search.append(k, String(v));
-    }
-  }
-  const qs = search.toString();
-  const signature = crypto
-    .createHmac("sha256", secretKey)
-    .update(qs)
-    .digest("hex");
-  return `${qs}&signature=${signature}`;
+  consolidarTudo?: boolean;
+  maxTentativasLiquidacao?: number;
+  intervalosLiquidacaoMs?: number[];
 }
 
 /**
@@ -135,24 +131,25 @@ export async function getFundingWallet(
   if (!apiKey || !secretKey) return [];
 
   const sapiBase = extrairBaseSapi(apiUrl);
-  const params: Record<string, string | number> = {
-    timestamp: Date.now(),
-    recvWindow: 60000,
-  };
-  if (asset && asset.trim()) {
-    params.asset = asset.trim().toUpperCase();
-  }
-
-  const signedQs = assinarQueryBinance(params, secretKey);
 
   try {
-    const response = await httpPost(
-      `${sapiBase}/sapi/v1/asset/get-funding-asset?${signedQs}`,
-      {
-        headers: { "X-MBX-APIKEY": apiKey },
-        timeout: 15000,
+    const response = await executarComRetryTimestamp(async () => {
+      const params: Record<string, string | number> = {
+        timestamp: obterTimestampBinance(),
+        recvWindow: 60000,
+      };
+      if (asset && asset.trim()) {
+        params.asset = asset.trim().toUpperCase();
       }
-    );
+      const signedQs = assinarQueryBinance(params, secretKey);
+      return httpPost(
+        `${sapiBase}/sapi/v1/asset/get-funding-asset?${signedQs}`,
+        {
+          headers: { "X-MBX-APIKEY": apiKey },
+          timeout: 15000,
+        }
+      );
+    }, apiUrl);
 
     if (!Array.isArray(response.data)) return [];
     return response.data.filter(
@@ -168,23 +165,6 @@ export async function getFundingWallet(
     );
     return [];
   }
-}
-
-function isErroPermissaoBinance(error: any): boolean {
-  const status = error?.response?.status;
-  const code = error?.response?.data?.code;
-  const msg = String(
-    error?.response?.data?.msg || error?.message || ""
-  ).toLowerCase();
-
-  return (
-    status === 401 ||
-    status === 403 ||
-    code === -1002 ||
-    code === -2015 ||
-    msg.includes("permissions") ||
-    msg.includes("invalid api-key")
-  );
 }
 
 /**
@@ -217,25 +197,24 @@ export async function transferirFundosParaSpot(
 
   const sapiBase = extrairBaseSapi(apiUrl);
   const amountStr = formatar7Casas(qtd).replace(/\.?0+$/, "") || "0";
-  const signedQs = assinarQueryBinance(
-    {
-      type: "FUNDING_MAIN",
-      asset: ativo,
-      amount: amountStr,
-      timestamp: Date.now(),
-      recvWindow: 60000,
-    },
-    secretKey
-  );
 
   try {
-    const response = await httpPost(
-      `${sapiBase}/sapi/v1/asset/transfer?${signedQs}`,
-      {
+    const response = await executarComRetryTimestamp(async () => {
+      const signedQs = assinarQueryBinance(
+        {
+          type: "FUNDING_MAIN",
+          asset: ativo,
+          amount: amountStr,
+          timestamp: obterTimestampBinance(),
+          recvWindow: 60000,
+        },
+        secretKey
+      );
+      return httpPost(`${sapiBase}/sapi/v1/asset/transfer?${signedQs}`, {
         headers: { "X-MBX-APIKEY": apiKey },
         timeout: 15000,
-      }
-    );
+      });
+    }, apiUrl);
 
     await AlertTele(
       `🔄 Resgate automático (Fundos ➔ Spot): ${formatar7Casas(qtd)} ${ativo} transferido para Spot.`
@@ -267,7 +246,7 @@ export async function transferirFundosParaSpot(
 }
 
 /**
- * Consulta saldos nas carteiras Spot e Fundos da Binance em paralelo,
+ * Consulta saldos nas carteiras Spot, Simple Earn e Fundos da Binance em paralelo,
  * trunca com 7 casas decimais e persiste USDT + cripto ativa no banco SQLite.
  */
 export async function consultarESalvarSaldos(
@@ -279,11 +258,13 @@ export async function consultarESalvarSaldos(
 
   const fetchSpot = deps.fetchSpot ?? getSpotWallet;
   const fetchFunding = deps.fetchFunding ?? (() => getFundingWallet());
+  const fetchEarn = deps.fetchEarn ?? (() => getSimpleEarnFlexiblePositions());
   const salvarNoBanco = deps.salvarNoBanco ?? salvarSaldosPar;
 
-  const [spotWallet, fundingBalances] = await Promise.all([
+  const [spotWallet, fundingBalances, earnPositions] = await Promise.all([
     fetchSpot(),
     fetchFunding(),
+    fetchEarn(),
   ]);
 
   const spotBalances: any[] = Array.isArray(spotWallet?.balances)
@@ -292,24 +273,38 @@ export async function consultarESalvarSaldos(
   const fundingLista: FundingBalanceItem[] = Array.isArray(fundingBalances)
     ? fundingBalances
     : [];
+  const earnLista: EarnFlexiblePosition[] = Array.isArray(earnPositions)
+    ? earnPositions
+    : [];
 
   const usdtSpot = extrairSaldoAtivo(spotBalances, "USDT");
   const usdtFunding = extrairSaldoAtivo(fundingLista, "USDT");
+  const usdtEarn = extrairSaldoEarnAtivo(earnLista, "USDT");
+
   const criptoSpot = extrairSaldoAtivo(spotBalances, moeda);
   const criptoFunding = extrairSaldoAtivo(fundingLista, moeda);
+  const criptoEarn = extrairSaldoEarnAtivo(earnLista, moeda);
 
   const usdt: SaldoParAtivo = {
     spotFree: usdtSpot.free,
     spotLocked: usdtSpot.locked,
     fundingFree: usdtFunding.free,
-    totalFree: truncar7Casas(usdtSpot.free + usdtFunding.free),
+    earnFree: usdtEarn.free,
+    earnLocked: usdtEarn.locked,
+    autoSubscribe: usdtEarn.autoSubscribe,
+    totalFree: truncar7Casas(usdtSpot.free + usdtFunding.free + usdtEarn.free),
   };
 
   const cripto: SaldoParAtivo = {
     spotFree: criptoSpot.free,
     spotLocked: criptoSpot.locked,
     fundingFree: criptoFunding.free,
-    totalFree: truncar7Casas(criptoSpot.free + criptoFunding.free),
+    earnFree: criptoEarn.free,
+    earnLocked: criptoEarn.locked,
+    autoSubscribe: criptoEarn.autoSubscribe,
+    totalFree: truncar7Casas(
+      criptoSpot.free + criptoFunding.free + criptoEarn.free
+    ),
   };
 
   await salvarNoBanco(
@@ -318,11 +313,13 @@ export async function consultarESalvarSaldos(
       spotFree: usdt.spotFree,
       spotLocked: usdt.spotLocked,
       fundingFree: usdt.fundingFree,
+      earnFree: usdt.earnFree,
     },
     {
       spotFree: cripto.spotFree,
       spotLocked: cripto.spotLocked,
       fundingFree: cripto.fundingFree,
+      earnFree: cripto.earnFree,
     }
   );
 
@@ -333,6 +330,7 @@ export async function consultarESalvarSaldos(
     cripto,
     spotBalances,
     fundingBalances: fundingLista,
+    earnPositions: earnLista,
   };
 }
 
@@ -342,10 +340,11 @@ function esperarMs(ms: number): Promise<void> {
 
 /**
  * Garante saldo disponível na carteira Spot antes de executar compra/venda:
- * 1. Consulta Spot + Fundos e atualiza o banco.
- * 2. Se Spot já atender ao valor mínimo, retorna imediatamente.
- * 3. Caso contrário, verifica Fundos; se houver saldo lá que viabilize a operação,
- *    resgata via FUNDING_MAIN, aguarda liquidação (~500ms), reconsulta e atualiza o banco.
+ * 1. Consulta Spot + Simple Earn + Fundos e atualiza o banco.
+ * 2. Se Spot já atender ao valor mínimo (e consolidarTudo não for solicitado), retorna imediatamente.
+ * 3. Caso contrário, se o total combinado (Spot + Earn + Fundos) viabilizar a operação,
+ *    resgata automaticamente do Simple Earn e/ou Fundos para Spot, faz polling curto de liquidação
+ *    e atualiza o banco.
  */
 export async function garantirSaldoNoSpot(
   asset: string,
@@ -358,58 +357,162 @@ export async function garantirSaldoNoSpot(
     symbol || (ativo === "USDT" ? DEFAULT_SYMBOL : `${ativo}USDT`);
   const consultar = deps.consultar ?? consultarESalvarSaldos;
   const transferir = deps.transferir ?? transferirFundosParaSpot;
+  const resgatarEarn = deps.resgatarEarn ?? resgatarSimpleEarnParaSpot;
   const aguardarMs = deps.aguardarMs ?? esperarMs;
+  const consolidarTudo = deps.consolidarTudo ?? false;
+  const intervalos = deps.intervalosLiquidacaoMs ?? [500, 800, 1200, 1500];
+  const maxTentativas = deps.maxTentativasLiquidacao ?? intervalos.length;
 
   const saldos = await consultar(par);
   const alvo = ativo === "USDT" ? saldos.usdt : saldos.cripto;
   const spotFree = alvo.spotFree;
   const fundingFree = alvo.fundingFree;
+  const earnFree = alvo.earnFree ?? 0;
 
-  // 1) Se já há saldo suficiente no Spot, segue direto sem transferir.
-  if (spotFree > 0 && spotFree >= valorMinimoNecessario) {
+  const spotSuficiente = spotFree > 0 && spotFree >= valorMinimoNecessario;
+
+  // 1) Se Spot já atende ao mínimo e não foi pedida consolidação completa (ou não há saldo fora do Spot), segue direto.
+  if (
+    spotSuficiente &&
+    (!consolidarTudo || (fundingFree <= 0 && earnFree <= 0))
+  ) {
     return {
       disponivelNoSpot: spotFree,
       resgatouDeFundos: false,
+      resgatouDeEarn: false,
       quantidadeResgatada: 0,
+      quantidadeResgatadaFundos: 0,
+      quantidadeResgatadaEarn: 0,
       fundingRestante: fundingFree,
+      earnRestante: earnFree,
     };
   }
 
-  // 2) Se não está no Spot em valor suficiente, tenta resgatar de Fundos.
-  const totalCombinado = truncar7Casas(spotFree + fundingFree);
-  if (
-    fundingFree > 0 &&
-    (totalCombinado >= valorMinimoNecessario || valorMinimoNecessario === 0)
-  ) {
-    const res = await transferir(ativo, fundingFree);
-    if (res.ok) {
-      await aguardarMs(500);
-      const saldosAtualizados = await consultar(par);
-      const alvoAtualizado =
+  // 2) Se não há saldo suficiente mesmo somando Spot + Earn + Fundos, não tenta resgatar poeira.
+  const totalCombinado = truncar7Casas(spotFree + fundingFree + earnFree);
+  if (valorMinimoNecessario > 0 && totalCombinado < valorMinimoNecessario) {
+    return {
+      disponivelNoSpot: spotFree,
+      resgatouDeFundos: false,
+      resgatouDeEarn: false,
+      quantidadeResgatada: 0,
+      quantidadeResgatadaFundos: 0,
+      quantidadeResgatadaEarn: 0,
+      fundingRestante: fundingFree,
+      earnRestante: earnFree,
+    };
+  }
+
+  // 3) Resgata de Simple Earn e/ou Fundos quando houver saldo elegível.
+  let resgatouDeEarn = false;
+  let quantidadeResgatadaEarn = 0;
+  let resgatouDeFundos = false;
+  let quantidadeResgatadaFundos = 0;
+  const erros: string[] = [];
+
+  if (earnFree > 0) {
+    const posicoesAtivo = (saldos.earnPositions || []).filter(
+      (p) => (p.asset || "").trim().toUpperCase() === ativo
+    );
+    const resEarn = await resgatarEarn(ativo, posicoesAtivo);
+    if (resEarn.ok && resEarn.quantidadeResgatada > 0) {
+      resgatouDeEarn = true;
+      quantidadeResgatadaEarn = resEarn.quantidadeResgatada;
+    } else if (resEarn.erro) {
+      erros.push(resEarn.erro);
+    }
+  }
+
+  if (fundingFree > 0) {
+    const resFund = await transferir(ativo, fundingFree);
+    if (resFund.ok && resFund.quantidadeTransferida > 0) {
+      resgatouDeFundos = true;
+      quantidadeResgatadaFundos = resFund.quantidadeTransferida;
+    } else if (resFund.erro) {
+      erros.push(resFund.erro);
+    }
+  }
+
+  const quantidadeResgatada = truncar7Casas(
+    quantidadeResgatadaEarn + quantidadeResgatadaFundos
+  );
+
+  // 4) Se algum resgate foi disparado, faz polling curto até o saldo aparecer no Spot.
+  if (resgatouDeEarn || resgatouDeFundos) {
+    let saldosAtualizados = saldos;
+    let alvoAtualizado = alvo;
+
+    for (let i = 0; i < Math.max(1, maxTentativas); i++) {
+      const espera = intervalos[i] ?? intervalos[intervalos.length - 1] ?? 500;
+      await aguardarMs(espera);
+      saldosAtualizados = await consultar(par);
+      alvoAtualizado =
         ativo === "USDT" ? saldosAtualizados.usdt : saldosAtualizados.cripto;
 
-      return {
-        disponivelNoSpot: alvoAtualizado.spotFree,
-        resgatouDeFundos: true,
-        quantidadeResgatada: res.quantidadeTransferida,
-        fundingRestante: alvoAtualizado.fundingFree,
-      };
+      const novoSpot = alvoAtualizado.spotFree;
+      const novoFunding = alvoAtualizado.fundingFree;
+      const novoEarn = alvoAtualizado.earnFree ?? 0;
+
+      const liquidouTudo =
+        novoSpot >= truncar7Casas(spotFree + quantidadeResgatada * 0.99);
+      const atingiuMinimoELimpou =
+        spotFree < valorMinimoNecessario &&
+        novoSpot >= valorMinimoNecessario &&
+        novoFunding === 0 &&
+        novoEarn === 0;
+
+      if (liquidouTudo || atingiuMinimoELimpou) {
+        break;
+      }
     }
 
+    const erroFinal =
+      alvoAtualizado.spotFree < valorMinimoNecessario && erros.length > 0
+        ? erros.join(" | ")
+        : undefined;
+
     return {
-      disponivelNoSpot: spotFree,
-      resgatouDeFundos: false,
-      quantidadeResgatada: 0,
-      fundingRestante: fundingFree,
-      erroResgate: res.erro,
+      disponivelNoSpot: alvoAtualizado.spotFree,
+      resgatouDeFundos,
+      resgatouDeEarn,
+      quantidadeResgatada,
+      quantidadeResgatadaFundos,
+      quantidadeResgatadaEarn,
+      fundingRestante: alvoAtualizado.fundingFree,
+      earnRestante: alvoAtualizado.earnFree ?? 0,
+      ...(erroFinal ? { erroResgate: erroFinal } : {}),
     };
   }
 
-  // 3) Sem saldo suficiente nem em Spot nem em Fundos.
+  // 5) Se Spot já era suficiente e um resgate complementar falhou, não trava a operação.
+  if (spotSuficiente) {
+    if (erros.length > 0) {
+      console.warn(
+        `⚠️ [Consolidacao] Spot já possui ${formatar7Casas(spotFree)} ${ativo}; resgate complementar ignorado: ${erros.join(" | ")}`
+      );
+    }
+    return {
+      disponivelNoSpot: spotFree,
+      resgatouDeFundos: false,
+      resgatouDeEarn: false,
+      quantidadeResgatada: 0,
+      quantidadeResgatadaFundos: 0,
+      quantidadeResgatadaEarn: 0,
+      fundingRestante: fundingFree,
+      earnRestante: earnFree,
+    };
+  }
+
+  // 6) Falhou o resgate necessário para atingir o mínimo.
   return {
     disponivelNoSpot: spotFree,
     resgatouDeFundos: false,
+    resgatouDeEarn: false,
     quantidadeResgatada: 0,
+    quantidadeResgatadaFundos: 0,
+    quantidadeResgatadaEarn: 0,
     fundingRestante: fundingFree,
+    earnRestante: earnFree,
+    ...(erros.length > 0 ? { erroResgate: erros.join(" | ") } : {}),
   };
 }

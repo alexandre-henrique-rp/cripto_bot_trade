@@ -27,7 +27,7 @@ export default async function getCurrentPrice(
    
     const valor_atual = parseFloat(response.data.lastPrice);
     const valor_quantidade = quantity * valor_atual;
-    return parseFloat(valor_quantidade.toFixed(2));
+    return Number(valor_quantidade.toFixed(8));
   } catch (error) {
     console.error(
       "Erro ao buscar o preço atual:",

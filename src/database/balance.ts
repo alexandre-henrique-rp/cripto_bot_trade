@@ -1,13 +1,12 @@
-import { PrismaClient } from "@prisma/client";
+import { prisma as Prisma } from "./prisma.ts";
 import { truncar7Casas } from "../lib/symbol.ts";
-
-const Prisma = new PrismaClient();
 
 export interface SaldoAtivoInput {
   asset: string;
   spotFree: number;
   spotLocked?: number;
   fundingFree: number;
+  earnFree?: number;
 }
 
 export interface SaldoAtivoRegistro {
@@ -16,6 +15,7 @@ export interface SaldoAtivoRegistro {
   spotFree: number;
   spotLocked: number;
   fundingFree: number;
+  earnFree: number;
   totalFree: number;
   updatedAt: Date;
   createdAt: Date;
@@ -23,7 +23,7 @@ export interface SaldoAtivoRegistro {
 
 /**
  * Persiste (upsert) o saldo consolidado de um ativo no banco SQLite
- * separando Spot (livre e em ordem) e Fundos, sempre com 7 casas decimais.
+ * separando Spot (livre e em ordem), Simple Earn e Fundos, sempre com 7 casas decimais.
  */
 export async function salvarSaldoAtivo(
   input: SaldoAtivoInput
@@ -32,7 +32,8 @@ export async function salvarSaldoAtivo(
   const spotFree = truncar7Casas(input.spotFree);
   const spotLocked = truncar7Casas(input.spotLocked ?? 0);
   const fundingFree = truncar7Casas(input.fundingFree);
-  const totalFree = truncar7Casas(spotFree + fundingFree);
+  const earnFree = truncar7Casas(input.earnFree ?? 0);
+  const totalFree = truncar7Casas(spotFree + fundingFree + earnFree);
 
   return Prisma.assetBalance.upsert({
     where: { asset },
@@ -41,12 +42,14 @@ export async function salvarSaldoAtivo(
       spotFree,
       spotLocked,
       fundingFree,
+      earnFree,
       totalFree,
     },
     update: {
       spotFree,
       spotLocked,
       fundingFree,
+      earnFree,
       totalFree,
     },
   });

@@ -1,9 +1,9 @@
 import GET_CONFIG from "../../src/database/config.ts";
-import { obterMedias } from "../../src/analise/medias.ts";
+import { mediasEstaoProntas, obterMedias } from "../../src/analise/medias.ts";
 import formatarMoeda from "../../src/lib/format_moeda.ts";
 
 /**
- * Monta a mensagem com as 4 médias da janela de análise (24h -> 5 dias).
+ * Monta a mensagem com as referências de preço da janela de análise (1 a 5 dias).
  */
 export default async function media(): Promise<string> {
   try {
@@ -16,14 +16,28 @@ export default async function media(): Promise<string> {
       return `⏳ Ainda coletando dados do CoinMarketCap para ${symbol}. Aguarde alguns ciclos de coleta.`;
     }
 
+    const prontidao = mediasEstaoProntas(m);
+    const avisoHistorico = !prontidao.prontas
+      ? `\n\n⚠️ ${prontidao.motivo}`
+      : "";
+
+    let posicaoAtual = "entre a zona de compra e a de venda";
+    if (m.precoAtual <= m.mediaMinima) {
+      posicaoAtual = "na ZONA DE COMPRA (abaixo/igual à média mínima)";
+    } else if (m.precoAtual >= m.mediaVenda) {
+      posicaoAtual = "na ZONA DE VENDA (acima/igual à média de venda)";
+    }
+
     return (
-      `📊 *Médias de ${symbol}* (janela: ${m.janelaDias} dia(s), ${m.amostras} amostras)\n\n` +
-      `• 🔺 Máxima (max alta): ${formatarMoeda(m.maxAlta)}\n` +
-      `• 🟢 Média de venda: ${formatarMoeda(m.mediaVenda)}\n` +
+      `📊 MÉDIAS DE ${symbol} (janela: ${m.janelaDias} dia(s), ${m.amostras} amostras)\n\n` +
+      `• 🔺 Pico máximo da janela: ${formatarMoeda(m.maxAlta)}\n` +
+      `• 🟢 Zona de venda (média de venda): ${formatarMoeda(m.mediaVenda)}\n` +
       `• ⚪ Média geral: ${formatarMoeda(m.mediaGeral)}\n` +
-      `• 🔵 Média mínima: ${formatarMoeda(m.mediaMinima)}\n` +
-      `• 🔻 Mínima (min max): ${formatarMoeda(m.minMax)}\n\n` +
-      `• Preço atual (última coleta): ${formatarMoeda(m.precoAtual)}`
+      `• 🔵 Zona de compra (média mínima): ${formatarMoeda(m.mediaMinima)}\n` +
+      `• 🔻 Fundo mínimo da janela: ${formatarMoeda(m.minMax)}\n\n` +
+      `• Preço da última coleta: ${formatarMoeda(m.precoAtual)}\n` +
+      `• Situação: preço ${posicaoAtual}` +
+      avisoHistorico
     );
   } catch (error: any) {
     return `❌ Erro ao calcular médias: ${error?.message || String(error)}`;

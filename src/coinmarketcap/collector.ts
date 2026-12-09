@@ -1,7 +1,14 @@
 import { getCmcPrice, toCmcSymbol } from "./client.ts";
-import { savePriceHistory } from "../database/priceHistory.ts";
+import {
+  limparHistoricoAntigo,
+  savePriceHistory,
+} from "../database/priceHistory.ts";
 import GET_CONFIG from "../database/config.ts";
 import { notificarErroTelegram } from "../sms/notificacoes.ts";
+
+// Limpa histórico com mais de 7 dias no máximo 1x a cada 24h.
+let ultimaLimpezaMs = 0;
+const INTERVALO_LIMPEZA_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Faz uma única coleta de preço no CoinMarketCap e salva no histórico.
@@ -28,6 +35,20 @@ async function coletarUmaVez(): Promise<boolean> {
   console.log(
     `📥 [CMC] ${cmcSymbol} = $${price} salvo em ${new Date().toISOString()}`
   );
+
+  const agora = Date.now();
+  if (agora - ultimaLimpezaMs >= INTERVALO_LIMPEZA_MS) {
+    ultimaLimpezaMs = agora;
+    try {
+      const removidos = await limparHistoricoAntigo(7);
+      if (removidos > 0) {
+        console.log(`🧹 [CMC] Removidos ${removidos} registros antigos (> 7 dias) do histórico.`);
+      }
+    } catch {
+      // Falha na limpeza não deve interromper o coletor.
+    }
+  }
+
   return true;
 }
 

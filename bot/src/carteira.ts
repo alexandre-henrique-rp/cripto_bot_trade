@@ -5,6 +5,10 @@ import {
   extrairSaldoAtivo,
   getFundingWallet,
 } from "../../src/bank/funding.ts";
+import {
+  extrairSaldoEarnAtivo,
+  getSimpleEarnFlexiblePositions,
+} from "../../src/bank/earn.ts";
 import GET_CONFIG from "../../src/database/config.ts";
 import { salvarSaldosPar } from "../../src/database/balance.ts";
 import formatarMoeda from "../../src/lib/format_moeda.ts";
@@ -85,9 +89,12 @@ export function formatarMensagemCarteira(
   itens: ItemCarteira[],
   totalUsd: number,
   itensFundos: ItemCarteira[] = [],
-  totalFundosUsd: number = 0
+  totalFundosUsd: number = 0,
+  itensEarn: ItemCarteira[] = [],
+  totalEarnUsd: number = 0,
+  autoSubscribeAtivo: boolean = false
 ): string {
-  if (!itens.length && !itensFundos.length) {
+  if (!itens.length && !itensFundos.length && !itensEarn.length) {
     return "💼 Carteira Binance Spot\n\nNenhum ativo com saldo positivo encontrado.";
   }
 
@@ -97,6 +104,18 @@ export function formatarMensagemCarteira(
       )}`
     : `💼 Carteira Binance Spot\n\nNenhum ativo com saldo positivo no Spot.`;
 
+  const notaAutoSubscribe = autoSubscribeAtivo
+    ? `\n⚡ Inscrição Automática do Earn ativa na Binance (resgate automático antes das ordens).`
+    : `\nℹ️ Saldos no Simple Earn são resgatados automaticamente para Spot antes das operações.`;
+
+  const blocoEarn = itensEarn.length
+    ? `\n\n🌱 Binance Simple Earn (Flexível)\n\n${itensEarn
+        .map(formatarLinhaAtivo)
+        .join("\n")}\n\n💵 Total Earn estimado: ${formatarMoeda(
+        totalEarnUsd
+      )}${notaAutoSubscribe}`
+    : "";
+
   const blocoFundos = itensFundos.length
     ? `\n\n🏦 Carteira de Fundos (Funding)\n\n${itensFundos
         .map(formatarLinhaAtivo)
@@ -105,13 +124,13 @@ export function formatarMensagemCarteira(
       )}\nℹ️ Saldos em Fundos são resgatados automaticamente para Spot antes das operações.`
     : "";
 
-  const totalGeral = totalUsd + totalFundosUsd;
-  const rodapeTotal =
-    itensFundos.length > 0
-      ? `\n\n💰 Total geral (Spot + Fundos): ${formatarMoeda(totalGeral)}`
-      : "";
+  const totalGeral = totalUsd + totalEarnUsd + totalFundosUsd;
+  const temOutraCarteira = itensFundos.length > 0 || itensEarn.length > 0;
+  const rodapeTotal = temOutraCarteira
+    ? `\n\n💰 Total geral (Spot + Earn + Fundos): ${formatarMoeda(totalGeral)}`
+    : "";
 
-  return `${blocoSpot}${blocoFundos}${rodapeTotal}`;
+  return `${blocoSpot}${blocoEarn}${blocoFundos}${rodapeTotal}`;
 }
 
 /**
@@ -141,25 +160,30 @@ async function buscarMapaPrecosBinance(): Promise<Record<string, number>> {
 }
 
 /**
- * Comando /carteira — consulta todos os ativos com saldo nas contas Spot e Fundos
- * da Binance e atualiza no banco os saldos do par ativo.
+ * Comando /carteira — consulta todos os ativos com saldo nas contas Spot,
+ * Simple Earn (Flexível) e Fundos da Binance e atualiza no banco os saldos do par ativo.
  */
 export default async function carteira(): Promise<string> {
   try {
-    const [wallet, fundingBalances, precosMap, config] = await Promise.all([
-      getSpotWallet(),
-      getFundingWallet(),
-      buscarMapaPrecosBinance(),
-      GET_CONFIG(),
-    ]);
+    const [wallet, earnPositions, fundingBalances, precosMap, config] =
+      await Promise.all([
+        getSpotWallet(),
+        getSimpleEarnFlexiblePositions(),
+        getFundingWallet(),
+        buscarMapaPrecosBinance(),
+        GET_CONFIG(),
+      ]);
     const balances: BalanceBinance[] = wallet?.balances || [];
     const symbol = config.symbol || process.env.SYMBOL || "SOLUSDT";
     const moeda = symbol.replace(/USDT$/i, "");
 
     const usdtSpot = extrairSaldoAtivo(balances, "USDT");
     const usdtFunding = extrairSaldoAtivo(fundingBalances, "USDT");
+    const usdtEarn = extrairSaldoEarnAtivo(earnPositions, "USDT");
+
     const criptoSpot = extrairSaldoAtivo(balances, moeda);
     const criptoFunding = extrairSaldoAtivo(fundingBalances, moeda);
+    const criptoEarn = extrairSaldoEarnAtivo(earnPositions, moeda);
 
     await salvarSaldosPar(
       symbol,
@@ -167,23 +191,37 @@ export default async function carteira(): Promise<string> {
         spotFree: usdtSpot.free,
         spotLocked: usdtSpot.locked,
         fundingFree: usdtFunding.free,
+        earnFree: usdtEarn.free,
       },
       {
         spotFree: criptoSpot.free,
         spotLocked: criptoSpot.locked,
         fundingFree: criptoFunding.free,
+        earnFree: criptoEarn.free,
       }
     );
+
+    const earnBalances: BalanceBinance[] = earnPositions.map((p) => ({
+      asset: p.asset,
+      free: String(p.redeemableAmount),
+      locked: String(Math.max(0, p.totalAmount - p.redeemableAmount)),
+    }));
+    const autoSubscribeAtivo = earnPositions.some((p) => p.autoSubscribe);
 
     const { itens, totalUsd } = calcularItensCarteira(balances, precosMap);
     const { itens: itensFundos, totalUsd: totalFundosUsd } =
       calcularItensCarteira(fundingBalances, precosMap);
+    const { itens: itensEarn, totalUsd: totalEarnUsd } =
+      calcularItensCarteira(earnBalances, precosMap);
 
     return formatarMensagemCarteira(
       itens,
       totalUsd,
       itensFundos,
-      totalFundosUsd
+      totalFundosUsd,
+      itensEarn,
+      totalEarnUsd,
+      autoSubscribeAtivo
     );
   } catch (error: any) {
     return `❌ Erro ao consultar carteira na Binance: ${

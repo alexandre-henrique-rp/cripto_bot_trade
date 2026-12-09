@@ -1,11 +1,9 @@
-import { PrismaClient } from "@prisma/client";
+import { prisma as Prisma } from "./prisma.ts";
 import { resolverSimbolo } from "../lib/symbol.ts";
 import {
   cifrarSegredoBanco,
   decifrarSegredoBanco,
 } from "../config/vault.ts";
-
-const Prisma = new PrismaClient();
 
 export interface Config {
   id: string;

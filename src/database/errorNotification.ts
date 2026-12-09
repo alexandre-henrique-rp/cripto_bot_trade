@@ -1,6 +1,4 @@
-import { PrismaClient } from "@prisma/client";
-
-const Prisma = new PrismaClient();
+import { prisma as Prisma } from "./prisma.ts";
 
 /**
  * Salva uma nova notificação de erro no banco de dados.

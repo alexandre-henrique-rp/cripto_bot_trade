@@ -4,11 +4,11 @@ set -e
 echo "🔧 Garantindo diretório do volume (/data)..."
 mkdir -p /data
 
-if [ "${SKIP_DB_PUSH}" != "1" ]; then
-  echo "🔧 Aplicando schema no banco (prisma db push)..."
-  # Executa o Prisma sem expor as chaves da Binance/Telegram ao processo do CLI
+if [ "${SKIP_DB_PUSH}" != "1" ] && [ "${SKIP_DB_MIGRATE}" != "1" ]; then
+  echo "🔧 Aplicando migrations seguras no banco (src/database/migrate.ts)..."
+  # Executa a migração (com baseline automático para bancos legados) sem expor as chaves da Binance/Telegram ao processo
   env -u API_KEY_PROD -u SECRET_KEY_PROD -u BOT_TOKEN \
-    ./node_modules/.bin/prisma db push --skip-generate
+    node --experimental-strip-types -r dotenv/config src/database/migrate.ts
 fi
 
 # Sinaliza para o healthcheck do Docker/Coolify que a inicialização concluiu.

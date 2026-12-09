@@ -1,23 +1,28 @@
-import crypto from "crypto";
 import { httpGet } from "../lib/http.ts";
 import { getBinanceCredentials } from "../config/vault.ts";
 import { notificarErroTelegram } from "../sms/notificacoes.ts";
+import {
+  assinarQueryBinance,
+  executarComRetryTimestamp,
+  obterTimestampBinance,
+} from "./binanceAuth.ts";
 
 export default async function getSpotWallet() {
   const { apiKey, secretKey, apiUrl: baseUrl } = getBinanceCredentials();
 
-  const timestamp = Date.now();
-  const queryString = `timestamp=${timestamp}`;
-  const signature = crypto
-    .createHmac("sha256", secretKey)
-    .update(queryString)
-    .digest("hex");
-
   try {
-    const response = await httpGet(`${baseUrl}/v3/account`, {
-      headers: { "X-MBX-APIKEY": apiKey },
-      params: { timestamp, signature },
-    });
+    const response = await executarComRetryTimestamp(async () => {
+      const signedQs = assinarQueryBinance(
+        {
+          timestamp: obterTimestampBinance(),
+          recvWindow: 60000,
+        },
+        secretKey
+      );
+      return httpGet(`${baseUrl}/v3/account?${signedQs}`, {
+        headers: { "X-MBX-APIKEY": apiKey },
+      });
+    }, baseUrl);
 
     const responseData = {
       ...response.data,
@@ -29,7 +34,7 @@ export default async function getSpotWallet() {
     };
 
     return responseData;
-  } catch (error) {
+  } catch (error: any) {
     console.error(
       "Erro ao consultar o saldo:",
       error.response?.data || error.message

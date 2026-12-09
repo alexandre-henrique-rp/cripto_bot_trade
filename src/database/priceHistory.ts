@@ -1,6 +1,4 @@
-import { PrismaClient } from "@prisma/client";
-
-const Prisma = new PrismaClient();
+import { prisma as Prisma } from "./prisma.ts";
 
 /**
  * Salva uma leitura de preço no histórico.
@@ -33,4 +31,18 @@ export async function getPriceHistory(
     select: { price: true, createdAt: true },
   });
   return rows;
+}
+
+/**
+ * Remove registros de histórico mais antigos que `diasRetencao` dias
+ * para evitar crescimento indefinido do banco SQLite.
+ */
+export async function limparHistoricoAntigo(
+  diasRetencao: number = 7
+): Promise<number> {
+  const corte = new Date(Date.now() - diasRetencao * 24 * 60 * 60 * 1000);
+  const res = await Prisma.priceHistory.deleteMany({
+    where: { createdAt: { lt: corte } },
+  });
+  return res.count;
 }

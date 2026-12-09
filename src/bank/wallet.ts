@@ -1,8 +1,13 @@
-import crypto from "crypto";
 import { httpGet } from "../lib/http.ts";
 import { getBinanceCredentials } from "../config/vault.ts";
 import { saveErrorNotification } from "../database/errorNotification.ts";
 import AlertTele from "../sms/telegram.ts";
+import {
+  assinarQueryBinance,
+  executarComRetryTimestamp,
+  extrairBaseSapi,
+  obterTimestampBinance,
+} from "./binanceAuth.ts";
 
 
 /**
@@ -13,28 +18,25 @@ import AlertTele from "../sms/telegram.ts";
  *
  */
 export default async function getWalletBalance(): Promise<any> {
-  const { apiKey, secretKey } = getBinanceCredentials();
-  const baseUrl = `https://api.binance.com`;
-
-  const timestamp = Date.now();
-  const queryString = `timestamp=${timestamp}`;
-  const signature = crypto
-    .createHmac("sha256", secretKey)
-    .update(queryString)
-    .digest("hex");
+  const { apiKey, secretKey, apiUrl } = getBinanceCredentials();
+  const baseUrl = extrairBaseSapi(apiUrl);
 
   try {
-    const response = await httpGet(
-      `${baseUrl}/sapi/v1/asset/wallet/balance`,
-      {
+    const response = await executarComRetryTimestamp(async () => {
+      const signedQs = assinarQueryBinance(
+        {
+          timestamp: obterTimestampBinance(),
+          recvWindow: 60000,
+        },
+        secretKey
+      );
+      return httpGet(`${baseUrl}/sapi/v1/asset/wallet/balance?${signedQs}`, {
         headers: { "X-MBX-APIKEY": apiKey },
-        params: { timestamp, signature },
-      }
-    );
+      });
+    }, apiUrl);
 
-    
     return response.data;
-  } catch (error) {
+  } catch (error: any) {
     console.error(
       "Erro ao consultar o saldo:",
       error.response?.data || error.message

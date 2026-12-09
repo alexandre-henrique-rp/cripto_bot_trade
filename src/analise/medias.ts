@@ -1,5 +1,7 @@
 import { getPriceHistory } from "../database/priceHistory.ts";
 
+export const MIN_AMOSTRAS_OPERACAO = 3;
+
 export interface Medias {
   amostras: number; // quantidade de preços considerados
   janelaDias: number; // janela usada (dias)
@@ -45,6 +47,36 @@ export function calcularMedias(precos: number[]): Omit<
     mediaVenda: mediaDe(acima, mediaGeral),
     mediaMinima: mediaDe(abaixo, mediaGeral),
   };
+}
+
+/**
+ * Valida se já existem amostras e amplitude de preços suficientes para
+ * a estratégia de reversão operar com segurança.
+ */
+export function mediasEstaoProntas(medias: Medias | null): {
+  prontas: boolean;
+  motivo?: string;
+} {
+  if (!medias) {
+    return {
+      prontas: false,
+      motivo: "Aguardando primeiras coletas de preço do CoinMarketCap.",
+    };
+  }
+  if (medias.amostras < MIN_AMOSTRAS_OPERACAO) {
+    return {
+      prontas: false,
+      motivo: `Formando histórico inicial (${medias.amostras}/${MIN_AMOSTRAS_OPERACAO} amostras coletadas).`,
+    };
+  }
+  if (medias.maxAlta <= medias.minMax || medias.mediaGeral <= medias.mediaMinima) {
+    return {
+      prontas: false,
+      motivo:
+        "Histórico ainda sem variação de preço suficiente para definir zonas de compra e venda.",
+    };
+  }
+  return { prontas: true };
 }
 
 /**

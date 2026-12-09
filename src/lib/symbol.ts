@@ -71,7 +71,7 @@ export function ajustarQuantidade(
 
 /**
  * Ajusta a quantidade automaticamente de acordo com as regras de LOT_SIZE
- * do par negociado (ex: 2 casas para SOLUSDT, 3 para ETHUSDT).
+ * do par negociado (ex: 3 casas para SOLUSDT, 3 para ETHUSDT).
  */
 export function ajustarQuantidadePorSimbolo(
   quantidade: number,

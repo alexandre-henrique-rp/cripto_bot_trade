@@ -11,10 +11,11 @@ export default async function config(): Promise<string> {
       : "não definida";
 
     return (
-      `⚙️ *Configuração atual*\n\n` +
-      `• Par (symbol): ${c.symbol || "não definido"}\n` +
-      `• Reversal: ${c.reversal_percent}%\n` +
-      `• Auto-reversal: ${c.auto_reversal ? "ligado" : "desligado"}\n` +
+      `⚙️ CONFIGURAÇÃO ATUAL\n\n` +
+      `• Par negociado: ${c.symbol || "não definido"}\n` +
+      `• Operação: ${c.enabled ? "LIGADA 🟢" : "DESLIGADA ⏸️"}\n` +
+      `• Reversão: ${c.reversal_percent}%\n` +
+      `• Auto-ajuste de reversão: ${c.auto_reversal ? "ligado" : "desligado"}\n` +
       `• Janela de análise: ${c.analysis_window_days} dia(s)\n` +
       `• Intervalo de coleta CMC: ${c.cmc_interval_min} min\n` +
       `• CMC API key: ${cmc}`

@@ -1,4 +1,4 @@
-import newOrden from "./bank/order.ts";
+import { executarOrdemMercado } from "./bank/order.ts";
 import POST_DB from "./database/post.ts";
 import UPDATE_DB from "./database/update.ts";
 import GET_DB from "./database/get.ts";
@@ -10,16 +10,13 @@ import {
   formatarNotificacaoVenda,
   notificarErroTelegram,
 } from "./sms/notificacoes.ts";
-import {
-  saveErrorNotification,
-  getLastErrorNotification,
-} from "./database/errorNotification.ts";
 import GET_CONFIG from "./database/config.ts";
-import { obterMedias } from "./analise/medias.ts";
-import { decidirReversao } from "./analise/estrategia.ts";
+import { mediasEstaoProntas, obterMedias } from "./analise/medias.ts";
+import { decidirReversao, type DecisaoReversao } from "./analise/estrategia.ts";
 import {
   getMonitorState,
   setMonitorState,
+  type MonitorState,
 } from "./database/monitorState.ts";
 import { avaliarAutoReversal } from "./analise/auto_reversal.ts";
 import { verificarProntidao } from "./config/credentials.ts";
@@ -31,7 +28,6 @@ import {
 } from "./lib/symbol.ts";
 import {
   MIN_POSICAO_USD,
-  atualizarSaldosPeriodicamente,
   sincronizarPosicaoExistente,
 } from "./bank/syncPosition.ts";
 import {
@@ -49,9 +45,161 @@ function logEspera(msg: string) {
   }
 }
 
+// Log de monitoramento: imprime imediatamente se mudar fase/ação, ou 1x/minuto no mesmo estado.
+let ultimaChaveStatus = "";
+let ultimoLogStatusMs = 0;
+function logStatusTick(
+  symbol: string,
+  currentPrice: number,
+  decisao: DecisaoReversao
+) {
+  const chave = `${symbol}:${decisao.novoEstado.phase}:${decisao.acao}`;
+  const agora = Date.now();
+  if (
+    decisao.acao !== "NENHUMA" ||
+    chave !== ultimaChaveStatus ||
+    agora - ultimoLogStatusMs >= 60 * 1000
+  ) {
+    ultimaChaveStatus = chave;
+    ultimoLogStatusMs = agora;
+    console.log(
+      `📊 ${symbol} atual=$${currentPrice.toFixed(2)} | fase=${
+        decisao.novoEstado.phase
+      } | ${decisao.motivo}`
+    );
+  }
+}
+
 // Mutex em memória para impedir que dois ticks simultâneos do WebSocket
 // disparem ordens de compra/venda duplicadas antes do banco atualizar.
 let processandoTick = false;
+
+// Cooldown entre tentativas de ordem após falha (15s) para evitar spam na API.
+const COOLDOWN_RETRY_ORDEM_MS = 15 * 1000;
+let ultimaTentativaFalhaMs = 0;
+
+export interface ResultadoExecucaoCompra {
+  executada: boolean;
+}
+
+export interface ResultadoExecucaoVenda {
+  executada: boolean;
+  liberouPosicao: boolean;
+}
+
+export interface ProcessarDecisaoDeps {
+  executarCompraFn?: () => Promise<ResultadoExecucaoCompra>;
+  executarVendaFn?: () => Promise<ResultadoExecucaoVenda>;
+  salvarEstadoFn?: typeof setMonitorState;
+  agoraMs?: () => number;
+  ultimoErroMs?: number;
+  cooldownMs?: number;
+}
+
+/**
+ * Aplica a decisão da estratégia e só avança o monitorState para IDLE
+ * quando a ordem (compra/venda) realmente concluir — preservando o topo/fundo
+ * em memória/banco caso ocorra uma falha transitória.
+ */
+export async function processarDecisaoEExecutar(
+  decisao: DecisaoReversao,
+  estadoBanco: MonitorState,
+  currentPrice: number,
+  deps: ProcessarDecisaoDeps = {}
+): Promise<{
+  estadoSalvo: {
+    phase: MonitorState["phase"];
+    extremePrice: number | null;
+    lastPrice: number;
+  };
+  novoUltimoErroMs: number;
+  pulouPorCooldown: boolean;
+}> {
+  const salvarEstado = deps.salvarEstadoFn ?? setMonitorState;
+  const agora = (deps.agoraMs ?? Date.now)();
+  const cooldownMs = deps.cooldownMs ?? COOLDOWN_RETRY_ORDEM_MS;
+  let ultimoErroMs = deps.ultimoErroMs ?? ultimaTentativaFalhaMs;
+
+  if (decisao.acao === "NENHUMA") {
+    const estadoSalvo = {
+      phase: decisao.novoEstado.phase,
+      extremePrice: decisao.novoEstado.extremePrice,
+      lastPrice: currentPrice,
+    };
+    await salvarEstado(estadoBanco.id, estadoSalvo);
+    return { estadoSalvo, novoUltimoErroMs: ultimoErroMs, pulouPorCooldown: false };
+  }
+
+  // Evita bombardear a Binance a cada tick caso uma tentativa recente tenha falhado.
+  if (ultimoErroMs > 0 && agora - ultimoErroMs < cooldownMs) {
+    const estadoPreservado = {
+      phase: estadoBanco.phase,
+      extremePrice: estadoBanco.extremePrice,
+      lastPrice: currentPrice,
+    };
+    await salvarEstado(estadoBanco.id, estadoPreservado);
+    return {
+      estadoSalvo: estadoPreservado,
+      novoUltimoErroMs: ultimoErroMs,
+      pulouPorCooldown: true,
+    };
+  }
+
+  if (decisao.acao === "COMPRAR") {
+    const res = deps.executarCompraFn
+      ? await deps.executarCompraFn()
+      : { executada: false };
+
+    if (res.executada) {
+      const estadoFinal = {
+        phase: decisao.novoEstado.phase,
+        extremePrice: decisao.novoEstado.extremePrice,
+        lastPrice: currentPrice,
+      };
+      await salvarEstado(estadoBanco.id, estadoFinal);
+      return { estadoSalvo: estadoFinal, novoUltimoErroMs: 0, pulouPorCooldown: false };
+    }
+
+    const estadoPreservado = {
+      phase: estadoBanco.phase,
+      extremePrice: estadoBanco.extremePrice,
+      lastPrice: currentPrice,
+    };
+    await salvarEstado(estadoBanco.id, estadoPreservado);
+    return {
+      estadoSalvo: estadoPreservado,
+      novoUltimoErroMs: agora,
+      pulouPorCooldown: false,
+    };
+  }
+
+  // VENDER
+  const res = deps.executarVendaFn
+    ? await deps.executarVendaFn()
+    : { executada: false, liberouPosicao: false };
+
+  if (res.executada || res.liberouPosicao) {
+    const estadoFinal = {
+      phase: decisao.novoEstado.phase,
+      extremePrice: decisao.novoEstado.extremePrice,
+      lastPrice: currentPrice,
+    };
+    await salvarEstado(estadoBanco.id, estadoFinal);
+    return { estadoSalvo: estadoFinal, novoUltimoErroMs: 0, pulouPorCooldown: false };
+  }
+
+  const estadoPreservado = {
+    phase: estadoBanco.phase,
+    extremePrice: estadoBanco.extremePrice,
+    lastPrice: currentPrice,
+  };
+  await salvarEstado(estadoBanco.id, estadoPreservado);
+  return {
+    estadoSalvo: estadoPreservado,
+    novoUltimoErroMs: agora,
+    pulouPorCooldown: false,
+  };
+}
 
 /**
  * Controlador chamado a cada tick do WebSocket da Binance.
@@ -86,15 +234,16 @@ export default async function Controlador(currentPrice: number) {
       return;
     }
 
-    // 1) Carrega as médias da janela de análise (24h -> até 5 dias).
+    // 1) Carrega as médias da janela de análise (24h -> até 5 dias) e garante histórico mínimo.
     const medias = await obterMedias(symbol, config.analysis_window_days || 1);
-    if (!medias) {
-      // Ainda sem histórico suficiente do CoinMarketCap para operar (aguardando 1ª coleta).
-      logEspera("⏳ Coletando dados do CoinMarketCap... aguardando histórico de preços (sem médias ainda).");
+    const prontidaoMedias = mediasEstaoProntas(medias);
+    if (!prontidaoMedias.prontas || !medias) {
+      logEspera(`⏳ [CoinMarketCap] ${prontidaoMedias.motivo}`);
       return;
     }
 
-    // 2) Descobre se já temos a cripto comprada (estado da carteira).
+    // 2) Descobre se já temos a cripto comprada (estado da carteira) e mantém
+    //    sincronização bidirecional (Spot + Earn + Fundos) a cada 60s.
     const walletDb = await GET_DB(symbol);
     const mesmaMoeda =
       !walletDb?.symbol ||
@@ -104,18 +253,15 @@ export default async function Controlador(currentPrice: number) {
     let priceCompra = walletDb?.price || 0;
     let walletId = walletDb?.id || "";
 
-    // Se o banco local diz que não há compra aberta, verifica (a cada 60s)
-    // se já existe saldo da moeda na Binance (Spot + Fundos) para assumir e vender.
-    if (!temCripto) {
-      const sync = await sincronizarPosicaoExistente(symbol, currentPrice);
-      if (sync?.assumiu) {
-        temCripto = true;
-        priceCompra = sync.precoCompra;
-        walletId = sync.walletId;
-      }
-    } else {
-      // Mantém os saldos (Spot + Fundos) atualizados periodicamente no banco.
-      await atualizarSaldosPeriodicamente(symbol);
+    const sync = await sincronizarPosicaoExistente(symbol, currentPrice);
+    if (sync?.assumiu) {
+      temCripto = true;
+      priceCompra = sync.precoCompra;
+      walletId = sync.walletId;
+    } else if (sync?.posicaoLiberada) {
+      temCripto = false;
+      priceCompra = 0;
+      walletId = "";
     }
 
     // 3) Ajuste automático do reversal (se ligado). Só recalcula/avisa;
@@ -124,33 +270,32 @@ export default async function Controlador(currentPrice: number) {
       await avaliarAutoReversal(config, medias);
     }
 
-    // 4) Decide a ação via máquina de estados.
+    // 4) Decide a ação via máquina de estados (com proteção contra venda no prejuízo).
     const estadoBanco = await getMonitorState();
     const decisao = decidirReversao(
       temCripto,
       currentPrice,
       medias,
       reversal,
-      { phase: estadoBanco.phase, extremePrice: estadoBanco.extremePrice }
+      { phase: estadoBanco.phase, extremePrice: estadoBanco.extremePrice },
+      priceCompra
     );
 
-    console.log(
-      `📊 ${symbol} atual=${currentPrice} | fase=${decisao.novoEstado.phase} | ${decisao.motivo}`
+    logStatusTick(symbol, currentPrice, decisao);
+
+    // 5 e 6) Executa a ação (se houver) e persiste o estado apenas após confirmar sucesso.
+    const resultado = await processarDecisaoEExecutar(
+      decisao,
+      estadoBanco,
+      currentPrice,
+      {
+        ultimoErroMs: ultimaTentativaFalhaMs,
+        executarCompraFn: () => executarCompra(symbol, currentPrice),
+        executarVendaFn: () =>
+          executarVenda(symbol, currentPrice, priceCompra, walletId),
+      }
     );
-
-    // 5) Persiste o novo estado de monitoramento.
-    await setMonitorState(estadoBanco.id, {
-      phase: decisao.novoEstado.phase,
-      extremePrice: decisao.novoEstado.extremePrice,
-      lastPrice: currentPrice,
-    });
-
-    // 6) Executa a ação, se houver.
-    if (decisao.acao === "COMPRAR") {
-      await executarCompra(symbol, currentPrice);
-    } else if (decisao.acao === "VENDER") {
-      await executarVenda(symbol, currentPrice, priceCompra, walletId);
-    }
+    ultimaTentativaFalhaMs = resultado.novoUltimoErroMs;
   } catch (error: any) {
     await notificarErroControlado(error);
   } finally {
@@ -158,103 +303,150 @@ export default async function Controlador(currentPrice: number) {
   }
 }
 
-async function executarCompra(symbol: string, currentPrice: number) {
-  // 1) Verifica Spot e, se necessário, resgata USDT da carteira de Fundos (atualizando o banco).
-  const resSaldo = await garantirSaldoNoSpot("USDT", MIN_POSICAO_USD, symbol);
+export async function executarCompra(
+  symbol: string,
+  currentPrice: number
+): Promise<ResultadoExecucaoCompra> {
+  // 1) Verifica Spot e, se necessário, resgata USDT do Simple Earn e/ou Fundos (atualizando o banco).
+  const resSaldo = await garantirSaldoNoSpot("USDT", MIN_POSICAO_USD, symbol, {
+    consolidarTudo: true,
+  });
   const usdt = resSaldo.disponivelNoSpot;
+  const usdtParaGastar = ajustarQuantidade(usdt, 2);
 
-  if (usdt < MIN_POSICAO_USD) {
-    console.log(
+  if (usdtParaGastar < MIN_POSICAO_USD) {
+    logEspera(
       `🟡 Saldo USDT insuficiente para comprar (Spot: ${formatar7Casas(
         usdt
-      )} | Fundos: ${formatar7Casas(resSaldo.fundingRestante)}).`
+      )} | Earn: ${formatar7Casas(resSaldo.earnRestante)} | Fundos: ${formatar7Casas(
+        resSaldo.fundingRestante
+      )}).`
     );
-    return;
+    return { executada: false };
   }
 
-  // Envia a quantidade respeitando o LOT_SIZE da corretora (Binance)
-  const quantidadeAjustada = ajustarQuantidadePorSimbolo(
-    usdt / currentPrice,
-    symbol
-  );
-  if (quantidadeAjustada <= 0) {
-    console.log("🟡 Quantidade calculada abaixo do lote mínimo da corretora.");
-    return;
+  // Usa quoteOrderQty (valor em USDT truncado a 2 casas) para evitar erro -2010 por slippage.
+  const ordem = await executarOrdemMercado({
+    symbol,
+    side: "BUY",
+    quoteOrderQty: usdtParaGastar.toFixed(2),
+  });
+  if (!ordem.ok) {
+    return { executada: false };
   }
-  const ok = await newOrden(`${quantidadeAjustada}`, "BUY", symbol);
-  if (!ok) throw new Error("Falha ao executar ordem de compra");
 
   // 2) Atualiza os saldos pós-compra no banco SQLite
   const saldosPos = await consultarESalvarSaldos(symbol);
   const qtdComprada =
-    saldosPos.cripto.spotFree > 0 ? saldosPos.cripto.spotFree : quantidadeAjustada;
+    ordem.executedQty > 0
+      ? ordem.executedQty
+      : saldosPos.cripto.spotFree > 0
+      ? saldosPos.cripto.spotFree
+      : ajustarQuantidadePorSimbolo(usdtParaGastar / currentPrice, symbol);
+  const precoReal = ordem.avgPrice > 0 ? ordem.avgPrice : currentPrice;
+  const valorGastoReal =
+    ordem.cummulativeQuoteQty > 0 ? ordem.cummulativeQuoteQty : usdtParaGastar;
   const qtdFormatada = formatar7Casas(qtdComprada);
 
   const dataCompra = new Date();
   await POST_DB({
     symbol,
-    price: currentPrice,
+    price: precoReal,
     quantity: qtdFormatada,
     sellPrice: true,
-    usd: usdt,
+    usd: Number(valorGastoReal.toFixed(2)),
   });
 
   await AlertTele(
     formatarNotificacaoCompra({
       symbol,
       quantidade: qtdFormatada,
-      valorUsd: usdt,
-      precoUnitario: currentPrice,
+      valorUsd: valorGastoReal,
+      precoUnitario: precoReal,
       data: dataCompra,
     })
   );
+
+  return { executada: true };
 }
 
-async function executarVenda(
+export async function executarVenda(
   symbol: string,
   currentPrice: number,
   priceCompra: number,
   walletId: string
-) {
+): Promise<ResultadoExecucaoVenda> {
   const moeda = symbol.replace(/USDT$/i, "");
   const minCripto = truncar7Casas(MIN_POSICAO_USD / currentPrice);
 
-  // 1) Verifica Spot e, se necessário, resgata a cripto da carteira de Fundos (atualizando o banco).
-  const resSaldo = await garantirSaldoNoSpot(moeda, minCripto, symbol);
+  // 1) Verifica Spot e, se necessário, resgata a cripto do Simple Earn e/ou Fundos (atualizando o banco).
+  const resSaldo = await garantirSaldoNoSpot(moeda, minCripto, symbol, {
+    consolidarTudo: true,
+  });
   const quantidadeVenda = ajustarQuantidadePorSimbolo(
     resSaldo.disponivelNoSpot,
     symbol
   );
+  const valorVendaEstimadoUsd = quantidadeVenda * currentPrice;
 
-  if (quantidadeVenda <= 0) {
-    if (resSaldo.erroResgate || resSaldo.fundingRestante >= minCripto) {
+  if (quantidadeVenda <= 0 || valorVendaEstimadoUsd < MIN_POSICAO_USD) {
+    const restanteForaSpot = truncar7Casas(
+      resSaldo.fundingRestante + resSaldo.earnRestante
+    );
+    const totalComForaSpotUsd =
+      (resSaldo.disponivelNoSpot + restanteForaSpot) * currentPrice;
+
+    if (resSaldo.erroResgate || totalComForaSpotUsd >= MIN_POSICAO_USD) {
       console.log(
-        `🟡 Saldo de ${moeda} permanece em Fundos (${formatar7Casas(
+        `🟡 Saldo de ${moeda} permanece fora do Spot (Earn: ${formatar7Casas(
+          resSaldo.earnRestante
+        )} | Fundos: ${formatar7Casas(
           resSaldo.fundingRestante
         )}) aguardando resgate para Spot.`
       );
-      return;
+      return { executada: false, liberouPosicao: false };
     }
-    console.log("🟡 Sem saldo suficiente da cripto para vender. Liberando estado de compra.");
+
+    console.log(
+      `🟡 Apenas poeira de ${moeda} (${formatar7Casas(
+        resSaldo.disponivelNoSpot + restanteForaSpot
+      )} ≈ ${formatarMoeda(totalComForaSpotUsd)}, abaixo de ${formatarMoeda(
+        MIN_POSICAO_USD
+      )}). Liberando estado de compra.`
+    );
     if (walletId) {
       await UPDATE_DB({ id: walletId, sellPrice: false });
     }
-    return;
+    return { executada: false, liberouPosicao: true };
   }
 
-  const ok = await newOrden(`${quantidadeVenda}`, "SELL", symbol);
-  if (!ok) throw new Error("Falha ao executar ordem de venda");
+  const ordem = await executarOrdemMercado({
+    symbol,
+    side: "SELL",
+    quantity: `${quantidadeVenda}`,
+  });
+  if (!ordem.ok) {
+    return { executada: false, liberouPosicao: false };
+  }
 
   // 2) Atualiza os saldos pós-venda no banco SQLite
   await consultarESalvarSaldos(symbol);
 
   const dataVenda = new Date();
-  const valorInvestido = quantidadeVenda * priceCompra;
-  const valorRecebido = quantidadeVenda * currentPrice;
+  const qtdVendidaReal =
+    ordem.executedQty > 0 ? ordem.executedQty : quantidadeVenda;
+  const precoVendaReal = ordem.avgPrice > 0 ? ordem.avgPrice : currentPrice;
+  const valorRecebido =
+    ordem.cummulativeQuoteQty > 0
+      ? ordem.cummulativeQuoteQty
+      : qtdVendidaReal * precoVendaReal;
+  const valorInvestido = qtdVendidaReal * priceCompra;
   const lucroUsd = valorRecebido - valorInvestido;
-  const qtdVendaFormatada = formatar7Casas(quantidadeVenda);
+  const qtdVendaFormatada = formatar7Casas(qtdVendidaReal);
 
-  await UPDATE_DB({ id: walletId, sellPrice: false });
+  if (walletId) {
+    await UPDATE_DB({ id: walletId, sellPrice: false });
+  }
   await POST_VENDA({
     symbol,
     lucro: String(lucroUsd),
@@ -262,7 +454,7 @@ async function executarVenda(
     valor_investido: String(valorInvestido),
     quantidade: qtdVendaFormatada,
     price_compra: String(priceCompra),
-    price_venda: String(currentPrice),
+    price_venda: String(precoVendaReal),
   });
 
   await AlertTele(
@@ -270,13 +462,15 @@ async function executarVenda(
       symbol,
       quantidade: qtdVendaFormatada,
       precoCompra: priceCompra,
-      precoVenda: currentPrice,
+      precoVenda: precoVendaReal,
       valorInvestido,
       valorRecebido,
       lucroUsd,
       data: dataVenda,
     })
   );
+
+  return { executada: true, liberouPosicao: true };
 }
 
 // Envia o log do erro com data/hora e contexto para o Telegram.

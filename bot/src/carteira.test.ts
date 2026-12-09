@@ -50,11 +50,23 @@ describe("Comando /carteira (carteira Spot na Binance)", () => {
         SOLUSDT: 150,
       });
 
+    const { itens: itensEarn, totalUsd: totalEarnUsd } =
+      calcularItensCarteira(
+        [
+          { asset: "USDT", free: "20.1531618", locked: "0" },
+          { asset: "SOL", free: "0.0067474", locked: "0" },
+        ],
+        { SOLUSDT: 150 }
+      );
+
     const texto = formatarMensagemCarteira(
       itens,
       totalUsd,
       itensFundos,
-      totalFundosUsd
+      totalFundosUsd,
+      itensEarn,
+      totalEarnUsd,
+      true
     );
     assert.ok(texto.includes("💼 Carteira Binance Spot"));
     assert.ok(
@@ -62,9 +74,11 @@ describe("Comando /carteira (carteira Spot na Binance)", () => {
     );
     assert.ok(texto.includes("• USDT: 50.0000000"));
     assert.ok(texto.includes("💵 Total Spot estimado:"));
+    assert.ok(texto.includes("🌱 Binance Simple Earn (Flexível)"));
+    assert.ok(texto.includes("Inscrição Automática do Earn ativa"));
     assert.ok(texto.includes("🏦 Carteira de Fundos (Funding)"));
     assert.ok(texto.includes("• SOL: 0.2500000 ≈ $37.50"));
-    assert.ok(texto.includes("💰 Total geral (Spot + Fundos):"));
+    assert.ok(texto.includes("💰 Total geral (Spot + Earn + Fundos):"));
   });
 
   it("deve exibir mensagem amigável quando a carteira estiver vazia", () => {

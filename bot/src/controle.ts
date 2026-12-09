@@ -12,7 +12,7 @@ import formatarMoeda from "../../src/lib/format_moeda.ts";
  */
 export async function verificar(): Promise<string> {
   const config = await GET_CONFIG();
-  return `🔎 *Verificação do bot*\n\n${textoProntidao(config)}`;
+  return `🔎 VERIFICAÇÃO DO BOT\n\n${textoProntidao(config)}`;
 }
 
 /**
@@ -57,19 +57,24 @@ export async function assumirPosicao(precoManual?: number): Promise<string> {
       precoManual
     );
 
-    if (!res || !res.assumiu) {
-      return `ℹ️ Nenhum saldo suficiente de ${symbol.replace(
-        "USDT",
-        ""
-      )} encontrado na carteira Spot da Binance (mínimo US$ 5).`;
+    if (!res || (!res.assumiu && !res.jaEstavaPosicionada)) {
+      const moeda = symbol.replace("USDT", "");
+      if (res?.ehPoeira && res.quantidade > 0) {
+        return `ℹ️ Apenas poeira de ${moeda} encontrada (${res.quantidade} ${moeda} nas carteiras Spot, Earn e Fundos — abaixo do mínimo de US$ 5 para operar).`;
+      }
+      return `ℹ️ Nenhum saldo suficiente de ${moeda} encontrado nas carteiras Spot, Simple Earn ou Fundos da Binance (mínimo US$ 5).`;
     }
+
+    const avisoJaAberta = res.jaEstavaPosicionada
+      ? `\nℹ️ Posição já estava aberta no banco (preço preservado).`
+      : "";
 
     return (
       `✅ Posição assumida com sucesso!\n` +
       `• Par: ${symbol}\n` +
       `• Quantidade: ${res.quantidade}\n` +
       `• Preço base de compra: ${formatarMoeda(res.precoCompra)}\n` +
-      `• Status: monitorando momento de VENDA.`
+      `• Status: monitorando momento de VENDA.${avisoJaAberta}`
     );
   } catch (error: any) {
     return `❌ Erro ao assumir posição da Binance: ${

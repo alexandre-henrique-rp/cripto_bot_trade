@@ -1,10 +1,8 @@
-import { PrismaClient } from "@prisma/client";
+import { prisma as Prisma } from "../database/prisma.ts";
 import type { Config } from "../database/config.ts";
 import { UPDATE_CONFIG } from "../database/config.ts";
 import type { Medias } from "./medias.ts";
 import AlertTele from "../sms/telegram.ts";
-
-const Prisma = new PrismaClient();
 
 // Faixa segura para o reversal automático (mínimo 0.5% para mercados com baixa volatilidade).
 const MIN_REVERSAL = 0.5;
@@ -94,12 +92,13 @@ export async function avaliarAutoReversal(
 
   await UPDATE_CONFIG({ reversal_percent: sugerido });
   await AlertTele(
-    `🤖 *Auto-ajuste do reversal*\n` +
-      `Anterior: ${atual}%\nNovo: ${sugerido}%\n` +
-      `Motivo: volatilidade da janela ${(
+    `🤖 AUTO-AJUSTE DO REVERSAL\n\n` +
+      `• Anterior: ${atual}%\n` +
+      `• Novo: ${sugerido}%\n` +
+      `• Motivo: volatilidade da janela em ${(
         ((medias.maxAlta - medias.minMax) / medias.mediaGeral) *
         100
-      ).toFixed(1)}% e taxa de acerto das vendas ${(taxa * 100).toFixed(0)}%.`
+      ).toFixed(1)}% e taxa de acerto das vendas em ${(taxa * 100).toFixed(0)}%.`
   );
   console.log(`🤖 Auto-reversal ajustado: ${atual}% -> ${sugerido}%`);
 }

@@ -2,9 +2,16 @@ import getCurrentPrice from "../../src/bank/currentPrice.ts";
 import GET_CONFIG from "../../src/database/config.ts";
 import GET_DB from "../../src/database/get.ts";
 import { getMonitorState } from "../../src/database/monitorState.ts";
-import { obterMedias } from "../../src/analise/medias.ts";
-import { decidirReversao } from "../../src/analise/estrategia.ts";
-import { sincronizarPosicaoExistente } from "../../src/bank/syncPosition.ts";
+import { mediasEstaoProntas, obterMedias } from "../../src/analise/medias.ts";
+import {
+  FATOR_MIN_LUCRO_VENDA,
+  decidirReversao,
+} from "../../src/analise/estrategia.ts";
+import {
+  MIN_POSICAO_USD,
+  avaliarPosicaoCarteira,
+  sincronizarPosicaoExistente,
+} from "../../src/bank/syncPosition.ts";
 import { consultarESalvarSaldos } from "../../src/bank/funding.ts";
 import formatarMoeda from "../../src/lib/format_moeda.ts";
 import { formatar7Casas } from "../../src/lib/symbol.ts";
@@ -13,9 +20,11 @@ export interface DadosAtualizacao {
   symbol: string;
   moeda: string;
   usdtSpot: number;
+  usdtEarn?: number;
   usdtFundos: number;
   usdtTotal: number;
   criptoSpot: number;
+  criptoEarn?: number;
   criptoFundos: number;
   criptoTotal: number;
   valorMoedaUsd: number;
@@ -23,7 +32,9 @@ export interface DadosAtualizacao {
   posicaoLiberada: boolean;
   temCripto: boolean;
   precoCompra: number;
+  precoMinimoLucro?: number;
   fase: string;
+  extremePrice?: number | null;
   decisaoAcao: string;
   decisaoMotivo: string;
   mediasDisponiveis: boolean;
@@ -32,74 +43,134 @@ export interface DadosAtualizacao {
   mediaGeral?: number;
   maxAlta?: number;
   reversalPercent: number;
+  autoSubscribeAtivo?: boolean;
+  criptoEhPoeira?: boolean;
+}
+
+function traduzirFaseMonitoramento(
+  fase: string,
+  temCripto: boolean,
+  extremePrice?: number | null
+): string {
+  if (fase === "MONITOR_BUY") {
+    const fundo =
+      extremePrice && extremePrice > 0
+        ? ` (menor fundo visto: ${formatarMoeda(extremePrice)})`
+        : "";
+    return `Monitorando fundo para COMPRAR${fundo}`;
+  }
+  if (fase === "MONITOR_SELL") {
+    const topo =
+      extremePrice && extremePrice > 0
+        ? ` (maior topo visto: ${formatarMoeda(extremePrice)})`
+        : "";
+    return `Monitorando topo para VENDER${topo}`;
+  }
+  return temCripto
+    ? "Aguardando preço subir para zona de venda"
+    : "Aguardando preço cair para zona de compra";
 }
 
 /**
  * Formata o relatório de sincronização e recálculo da estratégia
- * para envio ao usuário no Telegram.
+ * para envio ao usuário no Telegram (texto puro, sem Markdown).
  */
 export function formatarMensagemAtualizar(dados: DadosAtualizacao): string {
+  const usdtEarn = dados.usdtEarn ?? 0;
+  const criptoEarn = dados.criptoEarn ?? 0;
+
   let avisoVenda = "";
   if (dados.posicaoLiberada) {
     avisoVenda =
-      `⚠️ *Detectada venda manual na Binance!*\n` +
-      `O saldo anterior de ${dados.moeda} foi liquidado na corretora. O bot liberou a posição anterior no banco e está pronto para uma nova COMPRA.\n\n`;
+      `⚠️ Detectada venda manual na Binance!\n` +
+      `O saldo anterior de ${dados.moeda} foi liquidado na corretora. A posição anterior foi liberada e o bot está pronto para uma nova COMPRA.\n\n`;
   }
 
-  const temFundos = dados.usdtFundos > 0 || dados.criptoFundos > 0;
-  const notaFundos = temFundos
-    ? `ℹ️ Há saldo na carteira de Fundos. O bot fará o resgate automático para Spot no momento da compra/venda.\n\n`
-    : "";
+  const notas: string[] = [];
+  if (usdtEarn > 0 || criptoEarn > 0 || dados.usdtFundos > 0 || dados.criptoFundos > 0) {
+    notas.push(
+      `ℹ️ Há saldo fora do Spot (Simple Earn/Fundos). O resgate para Spot acontece automaticamente antes da compra/venda.`
+    );
+  }
+  if (dados.autoSubscribeAtivo) {
+    notas.push(
+      `⚡ Inscrição Automática do Simple Earn está ATIVA na Binance — o bot resgata automaticamente antes de operar.`
+    );
+  }
+  if (dados.criptoEhPoeira) {
+    notas.push(
+      `🧹 O saldo residual de ${formatar7Casas(dados.criptoTotal)} ${dados.moeda} (≈ ${formatarMoeda(
+        dados.valorMoedaUsd
+      )}) está abaixo do mínimo de ${formatarMoeda(
+        MIN_POSICAO_USD
+      )} da Binance e é ignorado como poeira, mantendo o bot livre para COMPRAR.`
+    );
+  }
+  const notaExtra = notas.length ? `${notas.join("\n")}\n\n` : "";
+
+  const precoMinLucro =
+    dados.precoMinimoLucro ??
+    (dados.precoCompra > 0 ? dados.precoCompra * FATOR_MIN_LUCRO_VENDA : 0);
 
   const statusPosicao = dados.temCripto
-    ? `🟢 Posicionado (Monitorando VENDA)\n• Preço base de compra: ${formatarMoeda(
-        dados.precoCompra
-      )}`
-    : `⚪ Sem cripto (Aguardando oportunidade de COMPRA)`;
+    ? `🟢 Comprado (monitorando momento de VENDA)\n` +
+      `• Preço pago na compra: ${formatarMoeda(dados.precoCompra)}\n` +
+      `• Mínimo sem prejuízo (com taxas): ${formatarMoeda(precoMinLucro)}`
+    : `⚪ Sem cripto (livre para COMPRAR na baixa)`;
 
-  let blocoMedias = `• Médias da janela: Aguardando dados do CoinMarketCap\n`;
+  const faseLegivel = traduzirFaseMonitoramento(
+    dados.fase,
+    dados.temCripto,
+    dados.extremePrice
+  );
+
+  let blocoMedias = `• Médias da janela: aguardando histórico suficiente do CoinMarketCap\n`;
   if (dados.mediasDisponiveis && dados.mediaMinima && dados.mediaVenda) {
     blocoMedias =
-      `• Média Mínima (zona de compra): ${formatarMoeda(dados.mediaMinima)}\n` +
-      `• Média de Venda (zona de venda): ${formatarMoeda(dados.mediaVenda)}\n` +
-      `• Média Geral: ${formatarMoeda(dados.mediaGeral || 0)}\n` +
+      `• Zona de compra (média mínima): ${formatarMoeda(dados.mediaMinima)}\n` +
+      `• Média geral: ${formatarMoeda(dados.mediaGeral || 0)}\n` +
+      `• Zona de venda (média de venda): ${formatarMoeda(dados.mediaVenda)}\n` +
       (dados.maxAlta
-        ? `• Máxima da janela: ${formatarMoeda(dados.maxAlta)}\n`
+        ? `• Pico máximo da janela: ${formatarMoeda(dados.maxAlta)}\n`
         : "");
   }
 
-  let acaoEmoji = "⏳";
-  if (dados.decisaoAcao === "COMPRAR") acaoEmoji = "🟢 COMPRAR";
-  else if (dados.decisaoAcao === "VENDER") acaoEmoji = "🔴 VENDER";
-  else acaoEmoji = "⏸️ AGUARDAR";
+  let acaoTexto = "⏸️ AGUARDAR";
+  if (dados.decisaoAcao === "COMPRAR") acaoTexto = "🟢 COMPRAR AGORA";
+  else if (dados.decisaoAcao === "VENDER") acaoTexto = "🔴 VENDER AGORA";
 
   return (
-    `🔄 *Sincronização e Recálculo com a Binance*\n\n` +
+    `🔄 SINCRONIZAÇÃO COM A BINANCE (${dados.symbol})\n\n` +
     avisoVenda +
-    `💰 *Saldos na Binance (Spot + Fundos):*\n` +
-    `• USDT: Spot ${formatar7Casas(dados.usdtSpot)} | Fundos ${formatar7Casas(
-      dados.usdtFundos
-    )} (Total: ${formatarMoeda(dados.usdtTotal)})\n` +
+    `💰 SALDOS (Spot + Earn + Fundos)\n` +
+    `• USDT: Spot ${formatar7Casas(dados.usdtSpot)} | Earn ${formatar7Casas(
+      usdtEarn
+    )} | Fundos ${formatar7Casas(dados.usdtFundos)} (Total: ${formatarMoeda(
+      dados.usdtTotal
+    )})\n` +
     `• ${dados.moeda}: Spot ${formatar7Casas(
       dados.criptoSpot
-    )} | Fundos ${formatar7Casas(dados.criptoFundos)} (Total: ${formatar7Casas(
-      dados.criptoTotal
-    )} ≈ ${formatarMoeda(dados.valorMoedaUsd)})\n\n` +
-    notaFundos +
-    `📌 *Posição do Bot:*\n` +
-    `• Estado: ${statusPosicao}\n\n` +
-    `📊 *Mercado e Análise:*\n` +
-    `• Preço atual do ${dados.symbol}: ${formatarMoeda(dados.precoAtual)}\n` +
+    )} | Earn ${formatar7Casas(criptoEarn)} | Fundos ${formatar7Casas(
+      dados.criptoFundos
+    )} (Total: ${formatar7Casas(dados.criptoTotal)} ≈ ${formatarMoeda(
+      dados.valorMoedaUsd
+    )})\n\n` +
+    notaExtra +
+    `📌 SITUAÇÃO ATUAL\n` +
+    `• Posição: ${statusPosicao}\n` +
+    `• Monitoramento: ${faseLegivel}\n\n` +
+    `📊 REFERÊNCIAS DO MERCADO\n` +
+    `• Preço atual: ${formatarMoeda(dados.precoAtual)}\n` +
     blocoMedias +
     `• Reversão configurada: ${dados.reversalPercent}%\n\n` +
-    `🚦 *Próximo passo na estratégia:*\n` +
-    `• Sugestão imediata: ${acaoEmoji}\n` +
-    `• Situação: ${dados.decisaoMotivo}`
+    `🚦 PRÓXIMO PASSO\n` +
+    `• Decisão: ${acaoTexto}\n` +
+    `• Motivo: ${dados.decisaoMotivo}`
   );
 }
 
 /**
- * /atualizar ou /sincronizar — consulta a Binance na hora (Spot + Fundos),
+ * /atualizar ou /sincronizar — consulta a Binance na hora (Spot + Simple Earn + Fundos),
  * atualiza os saldos no banco SQLite, sincroniza a posição (fecha se vendeu ou
  * assume se comprou), busca as médias e recalcula imediatamente a estratégia.
  */
@@ -113,14 +184,17 @@ export default async function atualizar(): Promise<string> {
     // 1) Consulta a cotação atual do par na Binance
     const precoAtual = await getCurrentPrice(symbol, 1);
 
-    // 2) Consulta Spot + Fundos, salva no banco SQLite e sincroniza posição
+    // 2) Consulta Spot + Earn + Fundos, salva no banco SQLite e sincroniza posição
     const syncRes = await sincronizarPosicaoExistente(symbol, precoAtual, true);
     const posicaoLiberada = Boolean(syncRes?.posicaoLiberada);
     const saldos = syncRes?.saldos ?? (await consultarESalvarSaldos(symbol));
 
-    const valorMoedaUsd = Number(
-      (saldos.cripto.totalFree * precoAtual).toFixed(2)
+    const avalCripto = avaliarPosicaoCarteira(
+      saldos.cripto.totalFree,
+      symbol,
+      precoAtual
     );
+    const valorMoedaUsd = avalCripto.valorEstimadoUsd;
 
     // 3) Lê o estado da carteira no banco atualizado
     const walletDb = await GET_DB(symbol);
@@ -131,32 +205,42 @@ export default async function atualizar(): Promise<string> {
       walletDb?.sellPrice === true && !!walletDb?.price && mesmaMoeda;
     const precoCompra = walletDb?.price || 0;
 
-    // 4) Carrega as médias do CoinMarketCap
+    // 4) Carrega as médias do CoinMarketCap e valida prontidão
     const medias = await obterMedias(symbol, config.analysis_window_days || 1);
+    const prontidaoMedias = mediasEstaoProntas(medias);
+    const estadoBanco = await getMonitorState();
 
-    // 5) Recalcula a estratégia com o estado atual
+    // 5) Recalcula a estratégia com o estado real
     let decisaoAcao = "NENHUMA";
-    let decisaoMotivo = "Aguardando médias para recálculo.";
-    if (medias) {
-      const estadoBanco = await getMonitorState();
+    let decisaoMotivo =
+      prontidaoMedias.motivo || "Aguardando médias para recálculo.";
+    let faseAtual: string = estadoBanco.phase;
+    let extremeAtual: number | null = estadoBanco.extremePrice;
+
+    if (prontidaoMedias.prontas && medias) {
       const resultado = decidirReversao(
         temCripto,
         precoAtual,
         medias,
         reversal,
-        estadoBanco
+        estadoBanco,
+        precoCompra
       );
       decisaoAcao = resultado.acao;
       decisaoMotivo = resultado.motivo;
+      faseAtual = resultado.novoEstado.phase;
+      extremeAtual = resultado.novoEstado.extremePrice;
     }
 
     const dados: DadosAtualizacao = {
       symbol,
       moeda,
       usdtSpot: saldos.usdt.spotFree,
+      usdtEarn: saldos.usdt.earnFree ?? 0,
       usdtFundos: saldos.usdt.fundingFree,
       usdtTotal: saldos.usdt.totalFree,
       criptoSpot: saldos.cripto.spotFree,
+      criptoEarn: saldos.cripto.earnFree ?? 0,
       criptoFundos: saldos.cripto.fundingFree,
       criptoTotal: saldos.cripto.totalFree,
       valorMoedaUsd,
@@ -164,15 +248,22 @@ export default async function atualizar(): Promise<string> {
       posicaoLiberada,
       temCripto,
       precoCompra,
-      fase: temCripto ? "MONITOR_SELL" : "MONITOR_BUY",
+      precoMinimoLucro:
+        precoCompra > 0 ? precoCompra * FATOR_MIN_LUCRO_VENDA : 0,
+      fase: faseAtual,
+      extremePrice: extremeAtual,
       decisaoAcao,
       decisaoMotivo,
-      mediasDisponiveis: Boolean(medias),
+      mediasDisponiveis: Boolean(prontidaoMedias.prontas && medias),
       mediaMinima: medias?.mediaMinima,
       mediaVenda: medias?.mediaVenda,
       mediaGeral: medias?.mediaGeral,
       maxAlta: medias?.maxAlta,
       reversalPercent: reversal,
+      autoSubscribeAtivo: Boolean(
+        saldos.usdt.autoSubscribe || saldos.cripto.autoSubscribe
+      ),
+      criptoEhPoeira: avalCripto.ehPoeira,
     };
 
     return formatarMensagemAtualizar(dados);

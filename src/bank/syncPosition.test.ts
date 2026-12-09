@@ -39,6 +39,13 @@ describe("Sincronização de posição existente na Binance (Opção A)", () => 
     // 0.01 SOL a $180 = $1.80 (poeira abaixo de $5) -> não deve assumir
     const poeira = avaliarPosicaoCarteira(0.01, "SOLUSDT", 180);
     assert.equal(poeira.assumir, false);
+    assert.equal(poeira.ehPoeira, true);
+
+    // Cenário real da imagem do usuário: 0.00674749 SOL ≈ $0.42 a ~$62.04
+    const poeiraReal = avaliarPosicaoCarteira(0.00674749, "SOLUSDT", 62.04);
+    assert.equal(poeiraReal.assumir, false);
+    assert.equal(poeiraReal.ehPoeira, true);
+    assert.equal(poeiraReal.valorEstimadoUsd, 0.42);
   });
 
   it("deve validar a faixa de segurança do preço manual em /assumir (20% a 500%)", () => {

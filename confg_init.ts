@@ -1,12 +1,17 @@
-import { PrismaClient } from "@prisma/client";
-const prisma = new PrismaClient();
+import { prisma } from "./src/database/prisma.ts";
 
 const confg_init = async () => {
   try {
+    const existente = await prisma.config.findFirst();
+    if (existente) {
+      console.log("ℹ️ Configuração inicial já existe:", existente.id);
+      return existente;
+    }
+
     const save = await prisma.config.create({
       data: {
         symbol: process.env.SYMBOL || "SOLUSDT",
-        taxa_min: 1841.5,
+        taxa_min: 0,
         reversal_percent: 5,
         auto_reversal: false,
         cmc_interval_min: 5,
