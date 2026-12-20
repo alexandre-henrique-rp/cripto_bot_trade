@@ -18,7 +18,9 @@ export default function ajuda(): string {
     `/verificar — checa se todas as credenciais estão configuradas e se está ligado\n` +
     `/iniciar — liga a operação (só funciona com todas as credenciais prontas)\n` +
     `/parar — desliga a operação (para de comprar/vender; a coleta continua)\n` +
-    `/assumir — assume o saldo de cripto que já está na Binance (opcional: /assumir 180 para definir preço pago)\n\n` +
+    `/assumir — assume o saldo de cripto que já está na Binance e calcula o custo médio real pelo histórico de trades\n` +
+    `/assumir 180 — informa manualmente o preço pago (exige confirmação com /assumir_confirmar 180 em até 60s; faixa de 50% a 200% do preço atual)\n` +
+    `/assumir_confirmar 180 — confirma o preço informado no /assumir anterior\n\n` +
     `⚙️ CONFIGURAÇÃO\n` +
     `/config — mostra a configuração atual\n` +
     `/set_reversal 5 — define o % de reversão (ex: 5)\n` +
@@ -29,6 +31,7 @@ export default function ajuda(): string {
     `ℹ️ As chaves da Binance ficam no .env do servidor por segurança.\n\n` +
     `COMO O BOT DECIDE\n` +
     `• Compra: quando o preço entra na zona de compra (média mínima), ele acompanha a queda e só compra quando o preço sobe o % de reversão a partir do fundo (abaixo da média geral).\n` +
-    `• Venda: quando o preço entra na zona de venda (média de venda) e já cobre o preço pago + taxas, ele acompanha a alta e vende quando recua o % de reversão a partir do topo ou atinge a máxima da janela.`
+    `• Venda: quando o preço entra na zona de venda (média de venda) e já cobre o preço pago + taxas, ele acompanha a alta e vende quando recua o % de reversão a partir do topo ou atinge a máxima da janela.\n` +
+    `• Sem custo de compra conhecido, o bot nunca vende: use /assumir para informar o preço pago.`
   );
 }

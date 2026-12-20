@@ -15,7 +15,7 @@
     "db:migrate:deploy": "prisma migrate deploy",
     "db:migrate:status": "prisma migrate status",
     "generate": "prisma generate",
-    "test": "node --test --experimental-strip-types src/lib/symbol.test.ts bot/src/carteira.test.ts bot/src/atualizar.test.ts src/analise/medias.test.ts src/analise/estrategia.test.ts src/bank/syncPosition.test.ts src/bank/earn.test.ts src/bank/order.test.ts src/bank/funding.test.ts src/contolador.test.ts src/database/migrate.test.ts src/config/security.test.ts src/sms/notificacoes.test.ts"
+    "test": "node --test --experimental-strip-types src/lib/symbol.test.ts bot/src/carteira.test.ts bot/src/atualizar.test.ts src/analise/medias.test.ts src/analise/estrategia.test.ts src/bank/syncPosition.test.ts src/bank/costBasis.test.ts src/bank/earn.test.ts src/bank/order.test.ts src/bank/funding.test.ts src/contolador.test.ts src/database/migrate.test.ts src/config/security.test.ts src/sms/notificacoes.test.ts"
   },
   "keywords": [],
   "author": "Alexandre Henrique",

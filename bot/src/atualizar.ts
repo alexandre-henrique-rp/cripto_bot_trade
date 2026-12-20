@@ -32,6 +32,7 @@ export interface DadosAtualizacao {
   posicaoLiberada: boolean;
   temCripto: boolean;
   precoCompra: number;
+  custoDesconhecido?: boolean;
   precoMinimoLucro?: number;
   fase: string;
   extremePrice?: number | null;
@@ -112,11 +113,20 @@ export function formatarMensagemAtualizar(dados: DadosAtualizacao): string {
     dados.precoMinimoLucro ??
     (dados.precoCompra > 0 ? dados.precoCompra * FATOR_MIN_LUCRO_VENDA : 0);
 
-  const statusPosicao = dados.temCripto
-    ? `🟢 Comprado (monitorando momento de VENDA)\n` +
+  let statusPosicao: string;
+  if (!dados.temCripto) {
+    statusPosicao = `⚪ Sem cripto (livre para COMPRAR na baixa)`;
+  } else if (dados.custoDesconhecido) {
+    statusPosicao =
+      `🟡 Comprado, mas com custo de compra DESCONHECIDO\n` +
+      `• O bot NÃO vende esta posição até você informar o preço pago.\n` +
+      `• Use /assumir <preco_compra> (entre 50% e 200% do preço atual).`;
+  } else {
+    statusPosicao =
+      `🟢 Comprado (monitorando momento de VENDA)\n` +
       `• Preço pago na compra: ${formatarMoeda(dados.precoCompra)}\n` +
-      `• Mínimo sem prejuízo (com taxas): ${formatarMoeda(precoMinLucro)}`
-    : `⚪ Sem cripto (livre para COMPRAR na baixa)`;
+      `• Mínimo sem prejuízo (com taxas): ${formatarMoeda(precoMinLucro)}`;
+  }
 
   const faseLegivel = traduzirFaseMonitoramento(
     dados.fase,
@@ -201,9 +211,9 @@ export default async function atualizar(): Promise<string> {
     const mesmaMoeda =
       !walletDb?.symbol ||
       walletDb.symbol.toUpperCase() === symbol.toUpperCase();
-    const temCripto =
-      walletDb?.sellPrice === true && !!walletDb?.price && mesmaMoeda;
-    const precoCompra = walletDb?.price || 0;
+    const temCripto = walletDb?.sellPrice === true && mesmaMoeda;
+    const precoCompra = walletDb?.price ?? 0;
+    const custoDesconhecido = temCripto && !(precoCompra > 0);
 
     // 4) Carrega as médias do CoinMarketCap e valida prontidão
     const medias = await obterMedias(symbol, config.analysis_window_days || 1);
@@ -248,6 +258,7 @@ export default async function atualizar(): Promise<string> {
       posicaoLiberada,
       temCripto,
       precoCompra,
+      custoDesconhecido,
       precoMinimoLucro:
         precoCompra > 0 ? precoCompra * FATOR_MIN_LUCRO_VENDA : 0,
       fase: faseAtual,

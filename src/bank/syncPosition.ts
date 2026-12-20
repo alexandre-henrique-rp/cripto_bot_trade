@@ -1,5 +1,3 @@
-import { httpGet } from "../lib/http.ts";
-import { getBinanceCredentials } from "../config/vault.ts";
 import POST_DB from "../database/post.ts";
 import UPDATE_DB from "../database/update.ts";
 import GET_DB from "../database/get.ts";
@@ -12,18 +10,20 @@ import {
 } from "../lib/symbol.ts";
 import { getMonitorState, setMonitorState } from "../database/monitorState.ts";
 import {
-  assinarQueryBinance,
-  executarComRetryTimestamp,
-  obterTimestampBinance,
-} from "./binanceAuth.ts";
-import {
   consultarESalvarSaldos,
   type SaldosConsolidados,
 } from "./funding.ts";
+import { obterCustoBaseBinance } from "./costBasis.ts";
 
 // Valor mínimo em USD para considerar que existe uma posição real na carteira
 // (ignora "poeira" / frações residuais que a Binance não permite vender).
 export const MIN_POSICAO_USD = 5;
+
+// Faixa aceita para o preço manual informado em /assumir, em múltiplos do preço
+// atual de mercado. Faixa estreita de propósito: um valor fora dela indica erro
+// de digitação, e um preço errado faria o bot vender com prejuízo real.
+export const PRECO_MANUAL_MIN_FATOR = 0.5;
+export const PRECO_MANUAL_MAX_FATOR = 2;
 
 // Intervalo mínimo entre verificações automáticas de saldo na Binance (60s),
 // para não fazer chamadas REST a cada tick do WebSocket.
@@ -31,36 +31,25 @@ let ultimaVerificacaoMs = 0;
 let ultimaAtualizacaoSaldosMs = 0;
 const INTERVALO_SYNC_MS = 60 * 1000;
 
-export interface TradeBinance {
-  price: string;
-  qty: string;
-  isBuyer: boolean;
-  time: number;
-}
+// Intervalo mínimo entre tentativas de recalcular o custo de uma posição cujo
+// custo é desconhecido. Sem isso, o bot consultaria o histórico de trades da
+// Binance a cada tick enquanto a posição não for resolvida.
+const INTERVALO_TENTATIVA_CUSTO_MS = 5 * 60 * 1000;
+const ultimaTentativaCustoMs = new Map<string, number>();
 
-/**
- * Extrai o preço da última compra (isBuyer = true) a partir do histórico de trades
- * da Binance. Se não houver, retorna o preço de fallback (cotação atual).
- */
-export function extrairPrecoUltimaCompra(
-  trades: TradeBinance[],
-  fallbackPrice: number
-): number {
-  if (!Array.isArray(trades) || trades.length === 0) return fallbackPrice;
-  const compras = trades.filter((t) => t && t.isBuyer === true);
-  if (compras.length === 0) return fallbackPrice;
-
-  // Ordena pelo timestamp (mais recente por último)
-  compras.sort((a, b) => (a.time || 0) - (b.time || 0));
-  const ultima = compras[compras.length - 1];
-  const preco = parseFloat(ultima.price);
-  return Number.isFinite(preco) && preco > 0 ? preco : fallbackPrice;
+function podeTentarCalcularCusto(symbol: string, forcar: boolean): boolean {
+  if (forcar) return true;
+  const agora = Date.now();
+  const ultima = ultimaTentativaCustoMs.get(symbol) ?? 0;
+  if (agora - ultima < INTERVALO_TENTATIVA_CUSTO_MS) return false;
+  ultimaTentativaCustoMs.set(symbol, agora);
+  return true;
 }
 
 /**
  * Valida se o preço manual informado em /assumir está dentro de uma banda
- * razoável em relação ao preço atual de mercado (entre 20% e 500%),
- * evitando manipulação contábil acidental ou maliciosa.
+ * plausível em relação ao preço atual de mercado (entre 50% e 200%),
+ * evitando erro de digitação que force venda no prejuízo.
  */
 export function validarPrecoManual(
   precoManual: number,
@@ -68,7 +57,10 @@ export function validarPrecoManual(
 ): boolean {
   if (!Number.isFinite(precoManual) || precoManual <= 0) return false;
   if (!Number.isFinite(precoAtual) || precoAtual <= 0) return true;
-  return precoManual >= precoAtual * 0.2 && precoManual <= precoAtual * 5;
+  return (
+    precoManual >= precoAtual * PRECO_MANUAL_MIN_FATOR &&
+    precoManual <= precoAtual * PRECO_MANUAL_MAX_FATOR
+  );
 }
 
 /**
@@ -103,42 +95,6 @@ export function avaliarPosicaoCarteira(
   };
 }
 
-/**
- * Consulta o último preço de compra do par na Binance (/v3/myTrades).
- * Em caso de falha ou sem histórico, retorna fallbackPrice.
- */
-async function buscarUltimoPrecoCompraBinance(
-  symbol: string,
-  fallbackPrice: number
-): Promise<number> {
-  const { apiKey, secretKey, apiUrl } = getBinanceCredentials();
-  const baseUrl = apiUrl || "https://api.binance.com/api";
-
-  if (!apiKey || !secretKey) return fallbackPrice;
-
-  try {
-    const response = await executarComRetryTimestamp(async () => {
-      const signedQs = assinarQueryBinance(
-        {
-          symbol,
-          limit: 20,
-          timestamp: obterTimestampBinance(),
-          recvWindow: 60000,
-        },
-        secretKey
-      );
-      return httpGet(`${baseUrl}/v3/myTrades?${signedQs}`, {
-        headers: { "X-MBX-APIKEY": apiKey },
-        timeout: 10000,
-      });
-    }, baseUrl);
-
-    return extrairPrecoUltimaCompra(response.data, fallbackPrice);
-  } catch {
-    return fallbackPrice;
-  }
-}
-
 export interface ResultadoSync {
   assumiu: boolean;
   jaEstavaPosicionada?: boolean;
@@ -146,6 +102,9 @@ export interface ResultadoSync {
   ehPoeira?: boolean;
   quantidade: number;
   precoCompra: number;
+  /** true quando não foi possível determinar o custo de compra da posição */
+  custoDesconhecido?: boolean;
+  motivoCusto?: string;
   walletId: string;
   saldos?: SaldosConsolidados;
 }
@@ -170,7 +129,10 @@ export async function atualizarSaldosPeriodicamente(
  * Verifica na Binance (Spot + Simple Earn + Fundos) se já existe saldo da cripto quando o
  * banco local diz que não há compra em aberto, ou se a posição local já foi liquidada.
  * - Se encontrar saldo >= $5 e não havia posição aberta, assume para monitorar VENDA.
- * - Se já havia posição aberta e continua >= $5 (sem precoManual), preserva o preço original.
+ * - Se já havia posição aberta com custo conhecido, preserva o preço original.
+ * - Se o custo de compra não puder ser determinado (posição veio de depósito,
+ *   transferência ou histórico truncado), assume a posição com `price = 0` e
+ *   marca `custoDesconhecido`: a estratégia bloqueia a venda até /assumir <preco>.
  * - Se o saldo caiu para < $5 (zerado ou apenas poeira), libera o banco e reseta para IDLE.
  */
 export async function sincronizarPosicaoExistente(
@@ -239,21 +201,21 @@ export async function sincronizarPosicaoExistente(
       throw new Error(
         `Preço manual (${formatarMoeda(
           precoManual
-        )}) fora da faixa plausível em relação ao mercado atual (${formatarMoeda(
-          currentPrice
-        )}).`
+        )}) fora da faixa aceita de ${PRECO_MANUAL_MIN_FATOR * 100}% a ${
+          PRECO_MANUAL_MAX_FATOR * 100
+        }% do preço de mercado atual (${formatarMoeda(currentPrice)}).`
       );
     }
   }
 
-  // Se já existe posição aberta para a mesma moeda e o usuário não forçou preço manual,
-  // preserva o preço de compra original no banco sem gerar alerta duplicado.
-  if (
-    walletAtual?.id &&
-    walletAtual.sellPrice === true &&
-    mesmaMoeda &&
-    precoManual === undefined
-  ) {
+  const posicaoAberta = Boolean(
+    walletAtual?.id && walletAtual.sellPrice === true && mesmaMoeda
+  );
+  const custoConhecido = Boolean(walletAtual?.price && walletAtual.price > 0);
+
+  // Se já existe posição aberta para a mesma moeda, com custo conhecido e sem
+  // preço manual, preserva o preço de compra original sem gerar alerta duplicado.
+  if (posicaoAberta && precoManual === undefined && custoConhecido) {
     const qtdFormatadaAtual = formatar7Casas(avaliacao.quantidadePrecisao7);
     if (walletAtual.quantity !== qtdFormatadaAtual) {
       const precoBase = walletAtual.price || currentPrice;
@@ -270,36 +232,62 @@ export async function sincronizarPosicaoExistente(
       ehPoeira: false,
       quantidade: avaliacao.quantidadePrecisao7,
       precoCompra: walletAtual.price || currentPrice,
+      custoDesconhecido: false,
       walletId: walletAtual.id,
       saldos,
     };
   }
 
-  const precoCompra =
-    precoManual && precoManual > 0
-      ? precoManual
-      : await buscarUltimoPrecoCompraBinance(symbol, currentPrice);
+  let precoCompra = 0;
+  let custoDesconhecido = false;
+  let motivoCusto: string | undefined;
+
+  if (precoManual !== undefined) {
+    precoCompra = precoManual;
+  } else if (podeTentarCalcularCusto(symbol, forcarVerificacao)) {
+    const custo = await obterCustoBaseBinance(
+      symbol,
+      avaliacao.quantidadePrecisao7
+    );
+    if (custo.coberto) {
+      precoCompra = custo.custoMedio;
+    } else {
+      custoDesconhecido = true;
+      motivoCusto = custo.motivo;
+    }
+  } else {
+    custoDesconhecido = true;
+    motivoCusto =
+      "Última tentativa de calcular o custo de compra falhou. Nova tentativa em até 5 minutos, ou use /assumir <preco_compra>.";
+  }
 
   const usdInvestido = Number(
     (avaliacao.quantidadePrecisao7 * precoCompra).toFixed(2)
   );
   const qtdFormatada = formatar7Casas(avaliacao.quantidadePrecisao7);
 
+  // Só grava e avisa quando algo mudou de fato: posição nova, preço manual
+  // aplicado ou custo resolvido. Sem isso, uma posição com custo desconhecido
+  // dispararia alerta no Telegram a cada sincronização.
+  const custoAnterior = walletAtual?.price ?? 0;
+  const houveMudanca =
+    !posicaoAberta ||
+    precoManual !== undefined ||
+    Math.abs(custoAnterior - precoCompra) > 1e-9;
+
   let walletId = walletAtual?.id || "";
 
-  if (
-    walletAtual?.id &&
-    walletAtual.sellPrice === true &&
-    walletAtual.symbol?.toUpperCase() === symbol.toUpperCase()
-  ) {
-    await UPDATE_DB({
-      id: walletAtual.id,
-      symbol,
-      price: precoCompra,
-      quantity: qtdFormatada,
-      usd: usdInvestido,
-      sellPrice: true,
-    });
+  if (posicaoAberta) {
+    if (houveMudanca) {
+      await UPDATE_DB({
+        id: walletAtual.id,
+        symbol,
+        price: precoCompra,
+        quantity: qtdFormatada,
+        usd: usdInvestido,
+        sellPrice: true,
+      });
+    }
   } else {
     const salvo = await POST_DB({
       symbol,
@@ -309,6 +297,19 @@ export async function sincronizarPosicaoExistente(
       sellPrice: true,
     });
     walletId = salvo?.id || "";
+  }
+
+  if (!houveMudanca) {
+    return {
+      assumiu: true,
+      ehPoeira: false,
+      quantidade: avaliacao.quantidadePrecisao7,
+      precoCompra,
+      custoDesconhecido,
+      motivoCusto,
+      walletId,
+      saldos,
+    };
   }
 
   const partesOrigem: string[] = [];
@@ -324,13 +325,27 @@ export async function sincronizarPosicaoExistente(
   const origemDetalhe =
     partesOrigem.length > 0 ? ` (${partesOrigem.join(" | ")})` : "";
 
+  const moeda = symbol.replace(/USDT$/i, "");
+  const cabecalho = posicaoAberta
+    ? `🔄 Custo de compra da posição de ${moeda} atualizado!`
+    : `🔄 Posição existente assumida da Binance!`;
+
+  const blocoCusto = custoDesconhecido
+    ? `⚠️ Custo de compra DESCONHECIDO.\n` +
+      `Motivo: ${motivoCusto || "não foi possível determinar"}.\n` +
+      `O bot NÃO vai vender esta posição até você informar o preço pago.\n` +
+      `Use /assumir <preco_compra> no Telegram (entre ${
+        PRECO_MANUAL_MIN_FATOR * 100
+      }% e ${PRECO_MANUAL_MAX_FATOR * 100}% do preço atual).`
+    : `Preço base de compra: ${formatarMoeda(precoCompra)}\n` +
+      `Valor investido: ${formatarMoeda(usdInvestido)}\n` +
+      `O bot agora está monitorando o momento de VENDA para esse saldo.`;
+
   await AlertTele(
-    `🔄 Posição existente assumida da Binance!\n` +
+    `${cabecalho}\n` +
       `Moeda: ${symbol}\n` +
       `Quantidade: ${qtdFormatada}${origemDetalhe}\n` +
-      `Preço base de compra: ${formatarMoeda(precoCompra)}\n` +
-      `Valor estimado: ${formatarMoeda(usdInvestido)}\n` +
-      `O bot agora está monitorando o momento de VENDA para esse saldo.`
+      blocoCusto
   );
 
   return {
@@ -338,6 +353,8 @@ export async function sincronizarPosicaoExistente(
     ehPoeira: false,
     quantidade: avaliacao.quantidadePrecisao7,
     precoCompra,
+    custoDesconhecido,
+    motivoCusto,
     walletId,
     saldos,
   };

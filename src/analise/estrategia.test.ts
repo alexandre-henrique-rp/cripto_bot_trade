@@ -115,7 +115,8 @@ describe("Estratégia de Reversão e Travas de Segurança (Comprar na Baixa, Ven
       82.3,
       mediasExemplo,
       3,
-      estadoAnterior
+      estadoAnterior,
+      80.0 // preço pago
     );
 
     assert.equal(decisao.acao, "NENHUMA");
@@ -134,7 +135,8 @@ describe("Estratégia de Reversão e Travas de Segurança (Comprar na Baixa, Ven
       83.55, // >= maxAlta (83.5)
       mediasExemplo,
       3,
-      estadoAnterior
+      estadoAnterior,
+      80.0
     );
 
     assert.equal(decisao.acao, "VENDER");
@@ -174,7 +176,8 @@ describe("Estratégia de Reversão e Travas de Segurança (Comprar na Baixa, Ven
       82.58,
       mediasExemplo,
       5,
-      estadoAnterior
+      estadoAnterior,
+      80.0
     );
 
     assert.equal(decisao.acao, "VENDER");
@@ -261,8 +264,52 @@ describe("Estratégia de Reversão e Travas de Segurança (Comprar na Baixa, Ven
     const d2 = decidirReversao(true, 82.3, mediasExemplo, 5, {
       phase: "MONITOR_SELL",
       extremePrice: 83.2,
-    });
+    }, 80.0);
     assert.ok(!d1.motivo.includes("IDLE"));
     assert.ok(!d2.motivo.includes("IDLE"));
+  });
+
+  it("não deve vender quando o custo de compra é desconhecido (precoCompra ausente)", () => {
+    const decisao = decidirReversao(true, 83.55, mediasExemplo, 3, {
+      phase: "MONITOR_SELL",
+      extremePrice: 83.4,
+    });
+
+    assert.equal(decisao.acao, "NENHUMA");
+    assert.equal(decisao.novoEstado.phase, "IDLE");
+    assert.equal(decisao.novoEstado.extremePrice, null);
+    assert.ok(decisao.motivo.includes("Custo de compra desconhecido"));
+    assert.ok(decisao.motivo.includes("/assumir"));
+  });
+
+  it("não deve vender quando o custo de compra é zero, negativo ou inválido", () => {
+    for (const custo of [0, -10, NaN, Infinity]) {
+      const decisao = decidirReversao(true, 83.55, mediasExemplo, 3, {
+        phase: "MONITOR_SELL",
+        extremePrice: 83.4,
+      }, custo);
+
+      assert.equal(decisao.acao, "NENHUMA", `custo ${custo} não pode vender`);
+      assert.ok(decisao.motivo.includes("Custo de compra desconhecido"));
+    }
+  });
+
+  it("deve bloquear a venda mesmo na máxima da janela quando o custo é desconhecido", () => {
+    const decisao = decidirReversao(true, 90.0, mediasExemplo, 3, {
+      phase: "IDLE",
+      extremePrice: null,
+    });
+
+    assert.equal(decisao.acao, "NENHUMA");
+    assert.ok(decisao.motivo.includes("Custo de compra desconhecido"));
+  });
+
+  it("não deve bloquear a compra por falta de custo de compra", () => {
+    const decisao = decidirReversao(false, 82.02, mediasExemplo, 0.5, {
+      phase: "MONITOR_BUY",
+      extremePrice: 81.6,
+    });
+
+    assert.equal(decisao.acao, "COMPRAR");
   });
 });

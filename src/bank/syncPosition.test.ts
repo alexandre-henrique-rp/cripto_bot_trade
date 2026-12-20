@@ -1,33 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  extrairPrecoUltimaCompra,
   avaliarPosicaoCarteira,
   validarPrecoManual,
 } from "./syncPosition.ts";
 
 describe("Sincronização de posição existente na Binance (Opção A)", () => {
-  it("deve extrair o preço da última compra (isBuyer = true) ordenada por horário", () => {
-    const trades = [
-      { price: "160.00", qty: "1.0", isBuyer: true, time: 1000 },
-      { price: "175.50", qty: "0.5", isBuyer: true, time: 3000 },
-      { price: "180.00", qty: "0.5", isBuyer: false, time: 4000 }, // venda, deve ignorar
-      { price: "165.00", qty: "1.0", isBuyer: true, time: 2000 },
-    ];
-    assert.equal(extrairPrecoUltimaCompra(trades, 190), 175.5);
-  });
-
-  it("deve usar o fallbackPrice quando não houver histórico de compras", () => {
-    assert.equal(extrairPrecoUltimaCompra([], 185.2), 185.2);
-    assert.equal(
-      extrairPrecoUltimaCompra(
-        [{ price: "180.00", qty: "1", isBuyer: false, time: 1000 }],
-        185.2
-      ),
-      185.2
-    );
-  });
-
   it("deve assumir a posição apenas quando o saldo de SOL atingir o mínimo em USD (>= $5)", () => {
     // 0.56789012 SOL a $180 -> quantidadePrecisao7 = 0.5678901, quantidadeAjustada = 0.567 (LOT_SIZE 3 casas)
     const valida = avaliarPosicaoCarteira(0.56789012, "SOLUSDT", 180);
@@ -48,10 +26,21 @@ describe("Sincronização de posição existente na Binance (Opção A)", () => 
     assert.equal(poeiraReal.valorEstimadoUsd, 0.42);
   });
 
-  it("deve validar a faixa de segurança do preço manual em /assumir (20% a 500%)", () => {
+  it("deve validar a faixa de segurança do preço manual em /assumir (50% a 200%)", () => {
     assert.equal(validarPrecoManual(180, 200), true);
+    assert.equal(validarPrecoManual(100, 200), true);
+    assert.equal(validarPrecoManual(400, 200), true);
+    assert.equal(validarPrecoManual(99, 200), false);
+    assert.equal(validarPrecoManual(401, 200), false);
     assert.equal(validarPrecoManual(0.01, 200), false);
     assert.equal(validarPrecoManual(999999, 200), false);
     assert.equal(validarPrecoManual(-10, 200), false);
+    assert.equal(validarPrecoManual(NaN, 200), false);
+  });
+
+  it("deve aceitar qualquer preço positivo quando o preço atual é desconhecido", () => {
+    assert.equal(validarPrecoManual(180, 0), true);
+    assert.equal(validarPrecoManual(180, NaN), true);
+    assert.equal(validarPrecoManual(0, 0), false);
   });
 });

@@ -248,9 +248,10 @@ export default async function Controlador(currentPrice: number) {
     const mesmaMoeda =
       !walletDb?.symbol ||
       walletDb.symbol.toUpperCase() === symbol.toUpperCase();
-    let temCripto =
-      walletDb?.sellPrice === true && !!walletDb?.price && mesmaMoeda;
-    let priceCompra = walletDb?.price || 0;
+    // Posição em aberto conta mesmo com custo desconhecido (price = 0): nesse caso a
+    // estratégia bloqueia a venda até /assumir, mas o bot não pode comprar de novo por cima.
+    let temCripto = walletDb?.sellPrice === true && mesmaMoeda;
+    let priceCompra = walletDb?.price ?? 0;
     let walletId = walletDb?.id || "";
 
     const sync = await sincronizarPosicaoExistente(symbol, currentPrice);
@@ -376,6 +377,15 @@ export async function executarVenda(
   priceCompra: number,
   walletId: string
 ): Promise<ResultadoExecucaoVenda> {
+  // Nunca vende sem saber o custo: a venda poderia ser prejuízo real e ainda
+  // seria reportada como lucro. A estratégia já bloqueia antes; esta é a guarda final.
+  if (!Number.isFinite(priceCompra) || priceCompra <= 0) {
+    console.warn(
+      "⛔ Venda bloqueada: custo de compra desconhecido. Use /assumir <preco_compra> no Telegram."
+    );
+    return { executada: false, liberouPosicao: false };
+  }
+
   const moeda = symbol.replace(/USDT$/i, "");
   const minCripto = truncar7Casas(MIN_POSICAO_USD / currentPrice);
 

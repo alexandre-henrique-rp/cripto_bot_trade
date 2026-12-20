@@ -29,7 +29,14 @@ import venda from "./src/venda.ts";
 import status from "./src/status.ts";
 import atualizar from "./src/atualizar.ts";
 import mostrarConfig from "./src/config.ts";
-import { verificar, iniciar, parar, assumirPosicao } from "./src/controle.ts";
+import {
+  verificar,
+  iniciar,
+  parar,
+  assumirPosicao,
+  solicitarAssumir,
+  confirmarAssumir,
+} from "./src/controle.ts";
 import { UPDATE_CONFIG } from "../src/database/config.ts";
 import { notificarErroTelegram } from "../src/sms/notificacoes.ts";
 
@@ -154,14 +161,31 @@ Bot.command("parar", async (ctx) =>
 Bot.command("assumir", async (ctx) =>
   exigirAdmin(ctx, async () => {
     const txt = arg(ctx).replace(",", ".");
-    const precoManual = txt ? parseFloat(txt) : undefined;
-    if (txt && (Number.isNaN(precoManual!) || precoManual! <= 0)) {
+    if (!txt) {
+      return reply(ctx, await assumirPosicao());
+    }
+    const precoManual = parseFloat(txt);
+    if (Number.isNaN(precoManual) || precoManual <= 0) {
       return reply(
         ctx,
         "Uso: /assumir ou /assumir <preco_compra>\nEx: /assumir 175.50"
       );
     }
-    return reply(ctx, await assumirPosicao(precoManual));
+    return reply(ctx, await solicitarAssumir(precoManual));
+  })
+);
+
+Bot.command("assumir_confirmar", async (ctx) =>
+  exigirAdmin(ctx, async () => {
+    const txt = arg(ctx).replace(",", ".");
+    const precoManual = parseFloat(txt);
+    if (!txt || Number.isNaN(precoManual) || precoManual <= 0) {
+      return reply(
+        ctx,
+        "Uso: /assumir_confirmar <preco_compra>\nEx: /assumir_confirmar 175.50"
+      );
+    }
+    return reply(ctx, await confirmarAssumir(precoManual));
   })
 );
 

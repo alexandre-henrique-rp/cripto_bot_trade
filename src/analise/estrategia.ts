@@ -31,7 +31,9 @@ export interface DecisaoReversao {
  *     => confirmação de que já está subindo (evita comprar em queda contínua / "faca caindo").
  *
  * VENDA (temos cripto):
- *   - Protege contra venda no prejuízo quando `precoCompra` é informado (exige >= precoCompra * 1.003).
+ *   - Exige `precoCompra` válido (> 0). Sem custo conhecido, NUNCA vende: sem saber
+ *     o preço pago, qualquer venda pode ser prejuízo real. Use /assumir <preco_compra>.
+ *   - Protege contra venda no prejuízo: exige precoAtual >= precoCompra * 1.003.
  *   - IDLE -> MONITOR_SELL quando o preço >= mediaVenda (entrou na zona de venda),
  *     ou vende imediatamente se atingir a máxima histórica (maxAlta > mediaGeral).
  *   - Em MONITOR_SELL, guarda o maior preço visto (topo). Vende quando o preço
@@ -146,20 +148,36 @@ export function decidirReversao(
   const phase: Phase = veioDeCompra ? "IDLE" : estado.phase;
   const extreme = veioDeCompra ? null : estado.extremePrice;
 
+  // Custo de compra desconhecido: sem saber o preço pago, qualquer venda pode ser
+  // prejuízo real. Bloqueia até o usuário informar via /assumir <preco_compra>.
+  const custoCompra =
+    typeof precoCompra === "number" &&
+    Number.isFinite(precoCompra) &&
+    precoCompra > 0
+      ? precoCompra
+      : null;
+
+  if (custoCompra === null) {
+    return {
+      acao: "NENHUMA",
+      novoEstado: { phase: "IDLE", extremePrice: null },
+      motivo:
+        "Custo de compra desconhecido para esta posição. Use /assumir <preco_compra> no Telegram para informar o preço pago antes de vender.",
+    };
+  }
+
   // Proteção contra venda no prejuízo: nunca vende abaixo do preço pago + taxas (0,3%).
-  if (precoCompra && precoCompra > 0) {
-    const precoMinimoVenda = precoCompra * FATOR_MIN_LUCRO_VENDA;
-    if (precoAtual < precoMinimoVenda) {
-      return {
-        acao: "NENHUMA",
-        novoEstado: { phase: "IDLE", extremePrice: null },
-        motivo: `Segurando posição: preço atual ($${precoAtual.toFixed(
-          2
-        )}) ainda está abaixo do mínimo sem prejuízo ($${precoMinimoVenda.toFixed(
-          2
-        )}, compra $${precoCompra.toFixed(2)} + taxas).`,
-      };
-    }
+  const precoMinimoVenda = custoCompra * FATOR_MIN_LUCRO_VENDA;
+  if (precoAtual < precoMinimoVenda) {
+    return {
+      acao: "NENHUMA",
+      novoEstado: { phase: "IDLE", extremePrice: null },
+      motivo: `Segurando posição: preço atual ($${precoAtual.toFixed(
+        2
+      )}) ainda está abaixo do mínimo sem prejuízo ($${precoMinimoVenda.toFixed(
+        2
+      )}, compra $${custoCompra.toFixed(2)} + taxas).`,
+    };
   }
 
   if (phase === "IDLE") {
